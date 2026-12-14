@@ -145,7 +145,9 @@ topic and the user ids to invite. `joinRoom` takes a room id, an alias or a
 completed with the own server, so `alice` works as well as `@alice:example.org`.
 `roomInfo` answers what the group settings dialog needs (name, topic, joined
 members, invited people, and whether this account may change them), `updateRoom`
-renames a room or changes its topic, and `leaveRoom` leaves it.
+renames a room or changes its topic, and `leaveRoom` leaves it. All three take a
+`roomId`; a `userId` instead finds the direct room with that person, so a normal
+chat has the same settings and no room is created for them.
 
 A group message carries the room name in `groupInfo.groupName`, so Corvus can
 title a chat that only a message created. `listGroups` names a room by its

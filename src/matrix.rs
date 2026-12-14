@@ -657,20 +657,29 @@ impl Session {
     }
 
     /// The room a settings request is about. A conversation key ("g:!room:server")
-    /// is accepted like a bare room id.
-    fn room_by_id(&self, params: &Map<String, Value>) -> Result<Room, String> {
-        let raw = param(params, &["roomId", "groupId"]).ok_or_else(|| fail("no room id"))?;
-        let id = RoomId::parse(raw.trim().strip_prefix("g:").unwrap_or(raw.trim()))
-            .map_err(|_| fail(format!("not a room id: {raw}")))?;
-        self.client
-            .get_room(&id)
-            .ok_or_else(|| fail(format!("unknown room {raw}")))
+    /// is accepted like a bare room id. A direct chat is a room as well: a user id
+    /// finds the room with that person, and no room is created for a settings
+    /// request.
+    async fn room_for_settings(&self, params: &Map<String, Value>) -> Result<Room, String> {
+        if let Some(raw) = param(params, &["roomId", "groupId"]) {
+            let id = RoomId::parse(raw.trim().strip_prefix("g:").unwrap_or(raw.trim()))
+                .map_err(|_| fail(format!("not a room id: {raw}")))?;
+            return self
+                .client
+                .get_room(&id)
+                .ok_or_else(|| fail(format!("unknown room {raw}")));
+        }
+        let raw = param(params, &["userId", "recipient"]).ok_or_else(|| fail("no room id"))?;
+        let user = UserId::parse(raw).map_err(|_| fail(format!("not a user id: {raw}")))?;
+        self.direct_room_with(&user)
+            .await
+            .ok_or_else(|| fail(format!("there is no chat with {raw} yet")))
     }
 
     /// The settings of one room for the group settings dialog: name, topic, the
     /// people in the room and what this account may change.
     async fn room_info(&self, params: &Map<String, Value>) -> Result<Value, String> {
-        let room = self.room_by_id(params)?;
+        let room = self.room_for_settings(params).await?;
         let me = self.client.user_id().ok_or_else(|| fail("not logged in"))?.to_owned();
         let levels = room.power_levels_or_default().await;
         let mine = levels.for_user(&me);
@@ -688,6 +697,9 @@ impl Session {
         }
         Ok(json!({
             "id": room.room_id().to_string(),
+            // A direct chat is one room with two people; Corvus labels the
+            // buttons of its settings with this.
+            "isGroup": self.is_group(&room).await,
             "name": room.name().unwrap_or_default(),
             "topic": room.topic().unwrap_or_default(),
             // A name or a topic is a state event every member may write only
@@ -702,7 +714,7 @@ impl Session {
     /// Changes the name and the topic of a room. Only what differs is sent, so
     /// saving an unchanged dialog does nothing.
     async fn update_room(&self, params: &Map<String, Value>) -> Result<Value, String> {
-        let room = self.room_by_id(params)?;
+        let room = self.room_for_settings(params).await?;
         let mut changed = false;
         if let Some(name) = params.get("name").and_then(Value::as_str).map(str::trim) {
             if name.is_empty() {
@@ -728,7 +740,7 @@ impl Session {
 
     /// Leaves a room. The server keeps the room; this account stops receiving it.
     async fn leave_room(&self, params: &Map<String, Value>) -> Result<Value, String> {
-        let room = self.room_by_id(params)?;
+        let room = self.room_for_settings(params).await?;
         room.leave()
             .await
             .map_err(|e| fail(format!("cannot leave the group: {e}")))?;

@@ -111,6 +111,29 @@ fn restrict_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The recovery key of the key backup, if the user gave one. It unlocks the
+/// room keys of the past, which is the only way to read older messages of an
+/// encrypted room.
+pub fn recovery_key_of(account: &str) -> Option<String> {
+    let text = fs::read_to_string(account_dir(account).join("recovery-key")).ok()?;
+    let text = text.trim().to_owned();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Remembers the recovery key. It is as sensitive as the password, so the file
+/// is readable by its owner only.
+pub fn set_recovery_key(account: &str, key: &str) -> std::io::Result<()> {
+    let dir = account_dir(account);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("recovery-key");
+    write_atomic(&path, key.trim().as_bytes())?;
+    restrict_permissions(&path)
+}
+
 /// Whether the store of an account was created without a passphrase.
 ///
 /// A SQLite store cannot change its passphrase later: opening an unencrypted

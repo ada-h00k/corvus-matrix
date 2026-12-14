@@ -55,6 +55,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "login" => matrix::login(&args[1..]),
         "logout" => matrix::logout(&args[1..]),
+        "recover" => matrix::recover(&args[1..]),
         _ => {
             // The `corvus-cli` command shape: `-o json listAccounts`,
             // `-a <account> jsonRpc`.
@@ -82,14 +83,21 @@ fn help() {
          usage:\n  \
          {NAME} --version\n  \
          {NAME} describe\n  \
-         {NAME} login --homeserver <url> --user <user id> [--password <password>]\n  \
+         {NAME} login --homeserver <url> --user <user id> [--password <password>]\n    \
+         [--recovery-key <key>]\n  \
+         {NAME} recover -a <user id> --key <recovery key>\n  \
          {NAME} logout -a <user id>\n  \
          {NAME} -o json listAccounts\n  \
          {NAME} -a <user id> jsonRpc\n\
          \n\
          The password can also come from CORVUS_MATRIX_PASSWORD, or be typed when\n\
          it is missing. CORVUS_CLI_SECRET encrypts the local Matrix store; Corvus\n\
-         passes it automatically."
+         passes it automatically.\n\
+         \n\
+         The recovery key of the key backup (Element: Settings -> Encryption ->\n\
+         Recovery key) unlocks the history of an encrypted account. It can be\n\
+         given at the login or later with `recover`, and it also comes from\n\
+         CORVUS_MATRIX_RECOVERY_KEY. Without it only new messages show up."
     );
 }
 

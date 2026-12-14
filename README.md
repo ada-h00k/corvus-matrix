@@ -50,12 +50,30 @@ minutes; the Qt program is not affected by that.
    ```
 
    The password is asked on the terminal, or read from `CORVUS_MATRIX_PASSWORD`.
-3. In Corvus: **Settings → Advanced → Backend program → Choose …**, pick
-   `corvus-matrix`, then **Reconnect**. Use the same dialog to switch back to
+   The recovery key of the key backup is optional and goes in
+   `CORVUS_MATRIX_RECOVERY_KEY` or `--recovery-key`.
+3. In Corvus: **Settings → Advanced**, switch Matrix on and choose the program,
+   then **Accounts → Matrix → Add account …**. The same page switches back to
    `corvus-cli`.
 
 `corvus-matrix -o json listAccounts` shows the linked accounts, `logout -a
-@you:example.org` removes one and its local data.
+@you:example.org` removes one and its local data. `recover -a @you:example.org
+--key <recovery key>` restores the history of an account that is already linked.
+
+## History and the recovery key
+
+A Matrix room is encrypted end to end, so the server holds messages this device
+cannot read without the room keys. Two ways lead to the older messages:
+
+- **Recovery key** (implemented): Element → Settings → Encryption → *Recovery
+  key*. `corvus-matrix` imports the room keys from the key backup with it and
+then replays the newest 40 messages of every room, so the chats are there on the
+  first start. The key is kept in `recovery-key` (mode 0600).
+- **Verification from another device** (not implemented yet): the emoji
+  comparison that Element offers. Until that exists, a device that was never
+  verified reads only what it received itself.
+
+Without either, new messages arrive normally, but the history stays empty.
 
 ## Where the data lives
 
@@ -66,6 +84,8 @@ $XDG_DATA_HOME/corvus-matrix/accounts/<hash>/
   store/           the SDK state store: rooms, members, crypto keys, message cache
   identity.json    timestamp ↔ event id, for quotes and read receipts
   session.json     the login: user id, device id, access token (mode 0600)
+  recovery-key     the key backup's recovery key, if one was given (mode 0600)
+  store-plain      marker: this store has no passphrase (a login from a terminal)
 ```
 
 The directory name is a hash, so the path does not repeat who the account talks

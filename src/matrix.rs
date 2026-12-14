@@ -14,7 +14,7 @@ use matrix_sdk::attachment::AttachmentConfig;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
-use matrix_sdk::room::Room;
+use matrix_sdk::room::{MessagesOptions, Room};
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
 use matrix_sdk::ruma::events::relation::{InReplyTo, Reply};
@@ -23,7 +23,7 @@ use matrix_sdk::ruma::events::room::message::{
 };
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, RoomId, UInt, UserId};
 use matrix_sdk::Client;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -229,6 +229,81 @@ impl Session {
         };
         let envelope = incoming.to_envelope()?;
         Some(protocol::notification("receive", json!({"envelope": envelope})).to_string())
+    }
+
+    /// Imports the room keys from the key backup with the recovery key.
+    ///
+    /// A Matrix room is encrypted end to end: the server keeps the messages, but
+    /// without the room keys they arrive as undecryptable events. The recovery
+    /// key of the backup is what Element asks for in that situation, and it is
+    /// the only way to read messages that were written before this device
+    /// existed. Without a stored key nothing happens, and only new messages
+    /// show up.
+    pub async fn restore_history(&self) -> Result<(), String> {
+        let Some(key) = accounts::recovery_key_of(&self.account) else {
+            return Ok(());
+        };
+        self.client
+            .encryption()
+            .recovery()
+            .recover(&key)
+            .await
+            .map_err(|e| fail(format!("the recovery key did not unlock the backup: {e}")))
+    }
+
+    /// Replays the newest messages of every joined room once after the start.
+    ///
+    /// The chat list of Corvus is built from its own history: without this, a
+    /// first start would show empty chats and a restart would lose what came in
+    /// while Corvus was closed. The first sync deliberately runs before the
+    /// handlers for the same reason the timestamps are stable: an event that was
+    /// already shown gets the same timestamp again, so Corvus keeps one copy.
+    async fn replay_recent(&self, out: mpsc::Sender<String>) {
+        const PER_ROOM: u32 = 40;
+        const TOTAL: usize = 1500;
+        let mut sent = 0usize;
+        // With a backup the room keys of the past are downloaded per room first,
+        // otherwise the messages of an encrypted room arrive unreadable.
+        let backups = self.client.encryption().backups().are_enabled().await;
+
+        for room in self.client.joined_rooms() {
+            if sent >= TOTAL {
+                return;
+            }
+            if room.state() != matrix_sdk::RoomState::Joined {
+                continue;
+            }
+            if backups {
+                let _ = self
+                    .client
+                    .encryption()
+                    .backups()
+                    .download_room_keys_for_room(room.room_id())
+                    .await;
+            }
+            let mut options = MessagesOptions::backward();
+            options.limit = UInt::from(PER_ROOM);
+            let Ok(messages) = room.messages(options).await else { continue };
+
+            // `dir=backward` answers newest first; Corvus reads a chat oldest first.
+            let mut lines = Vec::new();
+            for event in messages.chunk.iter().rev() {
+                let Ok(seen) = event.kind.raw().deserialize() else { continue };
+                let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(message)) = seen else {
+                    continue;
+                };
+                let Some(original) = message.as_original() else { continue };
+                if let Some(line) = self.notification_for(&room, original).await {
+                    lines.push(line);
+                }
+            }
+            for line in lines {
+                if sent >= TOTAL || out.send(line).await.is_err() {
+                    return;
+                }
+                sent += 1;
+            }
+        }
     }
 
     /// Registers the handlers that push messages out. Called after the first
@@ -519,6 +594,12 @@ impl Session {
             }
         });
 
+        // The key backup is restored first: the room keys have to be there
+        // before the history is read, or the messages stay encrypted.
+        if let Err(message) = self.restore_history().await {
+            eprintln!("corvus-matrix: {message}");
+        }
+
         // The first sync fills the room list and remembers where "now" is. It
         // runs before the handlers exist, so old messages are not replayed into
         // a chat that already has them.
@@ -528,6 +609,12 @@ impl Session {
             .map_err(|e| fail(format!("the first sync failed: {e}")))?;
 
         self.register_handlers(out.clone());
+
+        // The history of every room, so the chats are there on the first start
+        // and a message that arrived while Corvus was closed is not lost.
+        let replay = self.clone();
+        let replay_out = out.clone();
+        tokio::spawn(async move { replay.replay_recent(replay_out).await });
 
         // Corvus ends the session by closing stdin. That has to stop the sync
         // loop too, or the process would outlive its parent.
@@ -717,6 +804,11 @@ pub fn login(args: &[String]) -> Result<(), String> {
     let password = flag(args, "--password")
         .or_else(|| std::env::var("CORVUS_MATRIX_PASSWORD").ok())
         .or_else(ask_password);
+    let recovery_key = flag(args, "--recovery-key").or_else(|| {
+        std::env::var("CORVUS_MATRIX_RECOVERY_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+    });
 
     let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(format!("cannot start the runtime: {e}")))?;
     runtime.block_on(async move {
@@ -753,6 +845,21 @@ pub fn login(args: &[String]) -> Result<(), String> {
             .map_err(|e| fail(format!("cannot save the login: {e}")))?;
         accounts::set_store_plain(&response.user_id.to_string(), store_passphrase().is_none())
             .map_err(|e| fail(format!("cannot record the store type: {e}")))?;
+
+        // The recovery key is optional: with it the messages that were written
+        // before this device existed become readable.
+        if let Some(key) = recovery_key {
+            accounts::set_recovery_key(&response.user_id.to_string(), &key)
+                .map_err(|e| fail(format!("cannot save the recovery key: {e}")))?;
+            match client.encryption().recovery().recover(&key).await {
+                Ok(()) => println!("restored the history with the recovery key"),
+                Err(error) => eprintln!(
+                    "corvus-matrix: the recovery key did not unlock the backup: {error}; \
+                     only new messages will show up"
+                ),
+            }
+        }
+
         // The first sync can take a while on a big account; it is not needed for
         // the login itself, so it is left to the first start.
         println!("linked {}", response.user_id);
@@ -796,6 +903,29 @@ fn ask_password() -> Option<String> {
 fn flag(args: &[String], name: &str) -> Option<String> {
     let index = args.iter().position(|arg| arg == name)?;
     args.get(index + 1).cloned()
+}
+
+/// `corvus-matrix recover -a <account> --key <recovery key>`
+///
+/// Restores the room keys of an account that is already linked, for a key that
+/// was not given at the login.
+pub fn recover(args: &[String]) -> Result<(), String> {
+    let account = flag(args, "-a")
+        .or_else(|| flag(args, "--user"))
+        .ok_or("recover needs -a <account>")?;
+    let key = flag(args, "--key")
+        .or_else(|| flag(args, "--recovery-key"))
+        .or_else(|| std::env::var("CORVUS_MATRIX_RECOVERY_KEY").ok())
+        .ok_or("recover needs --key <recovery key>")?;
+    accounts::set_recovery_key(&account, &key)
+        .map_err(|e| fail(format!("cannot save the recovery key: {e}")))?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(format!("cannot start the runtime: {e}")))?;
+    runtime.block_on(async move {
+        let session = Session::open(&account).await?;
+        session.restore_history().await?;
+        println!("restored the history of {account}");
+        Ok(())
+    })
 }
 
 /// `corvus-matrix logout -a <account>`

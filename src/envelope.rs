@@ -78,14 +78,20 @@ impl Incoming {
         if self.own {
             // Our own message, seen from another device: Corvus treats it like a
             // sent message and places it in the chat it was sent to.
+            //
+            // `sentMessage` carries the fields of the `dataMessage` itself, not a
+            // nested `dataMessage`: that is the shape signal-cli sends and the
+            // shape Corvus parses. A nested body would arrive with an empty text
+            // and be dropped as "not a message".
             let mut sent = json!({
                 "timestamp": self.ts_ms,
                 "destinationNumber": self.peer.clone().unwrap_or_default(),
             });
-            if self.group {
-                sent["groupInfo"] = json!({"groupId": self.room_id});
+            if let Some(fields) = data.as_object() {
+                for (key, value) in fields {
+                    sent[key] = value.clone();
+                }
             }
-            sent["dataMessage"] = data;
             return Some(json!({
                 "sourceUuid": self.sender,
                 "source": self.sender,
@@ -176,7 +182,9 @@ mod tests {
             envelope["syncMessage"]["sentMessage"]["destinationNumber"],
             json!("@alice:example.org")
         );
-        assert_eq!(envelope["syncMessage"]["sentMessage"]["dataMessage"]["message"], json!("hello"));
+        // The body sits in the sentMessage itself, like in signal-cli's envelope.
+        assert_eq!(envelope["syncMessage"]["sentMessage"]["message"], json!("hello"));
+        assert_eq!(envelope["syncMessage"]["sentMessage"]["expiresInSeconds"], json!(0));
         assert!(envelope["dataMessage"].is_null(), "not a plain dataMessage");
     }
 

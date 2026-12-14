@@ -119,6 +119,7 @@ fn describe() -> serde_json::Value {
             "attachments",
             "groups",
             "avatars",
+            "profiles",
             "receipts",
             "typing"
         ]

@@ -330,6 +330,8 @@ impl Session {
             "listContacts" => self.list_contacts().await,
             "listGroups" => self.list_groups().await,
             "getAvatar" => self.get_avatar(&params).await,
+            "getProfile" => self.get_profile().await,
+            "updateProfile" => self.update_profile(&params).await,
             "getAttachment" => self.get_attachment(&params).await,
             "sendReceipt" => self.send_receipt(&params).await,
             "sendTyping" => self.send_typing(&params).await,
@@ -477,6 +479,56 @@ impl Session {
         };
         let bytes = self.download(&uri).await?;
         Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+    }
+
+    /// Display name and avatar of the signed-in account. The GUI shows them in
+    /// Accounts → Matrix → Profile ….
+    async fn get_profile(&self) -> Result<Value, String> {
+        let account = self.client.account();
+        let display_name = account
+            .get_display_name()
+            .await
+            .map_err(|e| fail(format!("cannot read the display name: {e}")))?
+            .unwrap_or_default();
+        let mut avatar = String::new();
+        if let Ok(Some(uri)) = account.get_avatar_url().await {
+            if let Ok(bytes) = self.download(uri.as_str()).await {
+                avatar = base64::engine::general_purpose::STANDARD.encode(bytes);
+            }
+        }
+        Ok(json!({"displayName": display_name, "avatar": avatar}))
+    }
+
+    /// Changes the profile of the signed-in account: display name, avatar, or
+    /// both. `avatar` is a file path, `removeAvatar` clears the picture.
+    async fn update_profile(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let account = self.client.account();
+        if let Some(name) = params.get("displayName").and_then(Value::as_str) {
+            account
+                .set_display_name(Some(name))
+                .await
+                .map_err(|e| fail(format!("cannot set the display name: {e}")))?;
+        }
+        if params
+            .get("removeAvatar")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            account
+                .set_avatar_url(None)
+                .await
+                .map_err(|e| fail(format!("cannot remove the avatar: {e}")))?;
+        } else if let Some(path) = params.get("avatar").and_then(Value::as_str) {
+            let bytes = tokio::fs::read(path)
+                .await
+                .map_err(|e| fail(format!("cannot read {path}: {e}")))?;
+            let content_type = mime_for(path);
+            account
+                .upload_avatar(&content_type, bytes)
+                .await
+                .map_err(|e| fail(format!("cannot upload the avatar: {e}")))?;
+        }
+        Ok(json!({}))
     }
 
     async fn get_attachment(&self, params: &Map<String, Value>) -> Result<Value, String> {

@@ -1,0 +1,856 @@
+//! The Matrix side: one account, one process.
+//!
+//! Corvus starts this program as `corvus-matrix -a <user id> jsonRpc` and then
+//! talks to it the same way it talks to `corvus-cli`. This module owns the
+//! Matrix client, the sync loop and the method dispatch.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use matrix_sdk::attachment::AttachmentConfig;
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::config::SyncSettings;
+use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+use matrix_sdk::room::Room;
+use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::events::receipt::ReceiptThread;
+use matrix_sdk::ruma::events::relation::{InReplyTo, Reply};
+use matrix_sdk::ruma::events::room::message::{
+    MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
+};
+use matrix_sdk::ruma::events::room::MediaSource;
+use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::Client;
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+use crate::accounts;
+use crate::envelope::{Attachment, Incoming};
+use crate::identity::Identity;
+use crate::protocol::{self, Request};
+
+/// The account (a Matrix user id) this process serves.
+pub struct Session {
+    client: Client,
+    account: String,
+    dir: PathBuf,
+    identity: Arc<Mutex<Identity>>,
+}
+
+impl Clone for Session {
+    fn clone(&self) -> Self {
+        Session {
+            client: self.client.clone(),
+            account: self.account.clone(),
+            dir: self.dir.clone(),
+            identity: Arc::clone(&self.identity),
+        }
+    }
+}
+
+fn fail(message: impl Into<String>) -> String {
+    message.into()
+}
+
+/// The unlock secret Corvus already hands to its backends. It encrypts the
+/// Matrix store, so the session keys and the message store are as protected as
+/// the chat history.
+fn store_passphrase() -> Option<String> {
+    std::env::var("CORVUS_CLI_SECRET").ok().filter(|secret| !secret.is_empty())
+}
+
+/// Opens the local store of an account and connects to its homeserver.
+///
+/// The SDK keeps rooms and crypto keys in the store; the login itself (user id,
+/// device id, access token) is a separate small file, so it is restored here.
+/// Nothing in this function talks to the network except the well-known lookup
+/// `build` may do.
+async fn connect(account: &str, homeserver: &str) -> Result<Client, String> {
+    let dir = accounts::account_dir(account);
+    std::fs::create_dir_all(&dir).map_err(|e| fail(format!("cannot create {}: {e}", dir.display())))?;
+    // The passphrase of a store cannot change after it was created, so an account
+    // that was logged in from a terminal (no Corvus secret) keeps its plain store.
+    let passphrase = if accounts::store_is_plain(account) { None } else { store_passphrase() };
+    if accounts::store_is_plain(account) && store_passphrase().is_some() {
+        eprintln!(
+            "corvus-matrix: the store of {account} is not encrypted (it was created without the Corvus secret); \
+             log out and in again from Corvus to encrypt it"
+        );
+    }
+    Client::builder()
+        .homeserver_url(homeserver)
+        .sqlite_store(dir.join("store"), passphrase.as_deref())
+        .build()
+        .await
+        .map_err(|e| fail(format!("cannot open the Matrix store: {e}")))
+}
+
+impl Session {
+    /// Opens the store of an account and restores its saved login, so a running
+    /// account needs no password.
+    pub async fn open(account: &str) -> Result<Session, String> {
+        let dir = accounts::account_dir(account);
+        let homeserver = accounts::homeserver_of(account)
+            .ok_or_else(|| fail(format!("{account} is not a corvus-matrix account")))?;
+        let stored = accounts::session_json(account)
+            .ok_or_else(|| fail(format!("{account} is not logged in; run `corvus-matrix login`")))?;
+        let session: MatrixSession = serde_json::from_str(&stored).map_err(|e| {
+            fail(format!(
+                "the saved Matrix login of {account} is unreadable ({e}); run `corvus-matrix login` again"
+            ))
+        })?;
+        let client = connect(account, &homeserver).await?;
+        client
+            .restore_session(session)
+            .await
+            .map_err(|e| fail(format!("cannot restore the Matrix session of {account}: {e}")))?;
+        Ok(Session {
+            client,
+            account: account.to_owned(),
+            identity: Arc::new(Mutex::new(Identity::load(&dir))),
+            dir,
+        })
+    }
+
+    fn room_id_of(&self, params: &Map<String, Value>) -> Option<String> {
+        // A room is named `groupId` (send) or `groupIds` (typing), always as the
+        // bare room id, but a stray `g:` from a conversation key is tolerated.
+        let raw = param(params, &["groupId", "groupIds"])?;
+        Some(raw.strip_prefix("g:").unwrap_or(raw).to_owned())
+    }
+
+    /// The room a request is about: a room id for a group chat, the other person
+    /// for a direct chat. A direct room is created on first use, like the
+    /// official clients do when a chat is opened.
+    async fn room_for(&self, params: &Map<String, Value>) -> Result<Room, String> {
+        if let Some(room_id) = self.room_id_of(params) {
+            let id = RoomId::parse(&room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
+            return self
+                .client
+                .get_room(&id)
+                .ok_or_else(|| fail(format!("unknown room {room_id}")));
+        }
+        let recipient = param(params, &["recipient", "recipients"]).ok_or_else(|| fail("no recipient"))?;
+        let user = UserId::parse(recipient).map_err(|_| fail(format!("not a user id: {recipient}")))?;
+        if let Some(room) = self.direct_room_with(&user).await {
+            return Ok(room);
+        }
+        self.client
+            .create_dm(&user)
+            .await
+            .map_err(|e| fail(format!("cannot start a chat with {recipient}: {e}")))
+    }
+
+    async fn direct_room_with(&self, user: &UserId) -> Option<Room> {
+        for room in self.client.joined_rooms() {
+            if room.state() != matrix_sdk::RoomState::Joined {
+                continue;
+            }
+            if !room.direct_targets().is_empty() {
+                if room.direct_targets().iter().any(|target| target.as_str() == user.as_str()) {
+                    return Some(room);
+                }
+                continue;
+            }
+            // A room nobody tagged as direct: two people in it is a direct chat.
+            let members = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await.ok()?;
+            if members.len() == 2 && members.iter().any(|member| member.user_id() == user) {
+                return Some(room);
+            }
+        }
+        None
+    }
+
+    /// The peer of a direct room, from our side.
+    async fn peer_of(&self, room: &Room) -> Option<OwnedUserId> {
+        let me = self.client.user_id()?;
+        let members = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await.ok()?;
+        members.iter().map(|member| member.user_id().to_owned()).find(|user| user != me)
+    }
+
+    async fn is_group(&self, room: &Room) -> bool {
+        if !room.direct_targets().is_empty() {
+            return false;
+        }
+        match room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
+            Ok(members) => members.len() > 2,
+            // Without a member list there is no reason to call it a group: a
+            // wrong "group" would put a direct chat into a room key that nobody
+            // can find again.
+            Err(_) => false,
+        }
+    }
+
+    // ---- receive -------------------------------------------------------
+
+    /// Turns one room message into a Corvus notification line.
+    async fn notification_for(&self, room: &Room, event: &OriginalSyncRoomMessageEvent) -> Option<String> {
+        let me = self.client.user_id();
+        let own = me == Some(&event.sender);
+        let group = self.is_group(room).await;
+        let member = room.get_member_no_sync(&event.sender).await.ok().flatten();
+        let sender_name = member
+            .as_ref()
+            .map(|m| m.name().to_owned())
+            .unwrap_or_else(|| event.sender.localpart().to_owned());
+        let peer = if group {
+            None
+        } else if own {
+            self.peer_of(room).await.map(|user| user.to_string())
+        } else {
+            Some(event.sender.to_string())
+        };
+
+        let origin_ms = i64::try_from(u64::from(event.origin_server_ts.0)).unwrap_or(0);
+        let room_id = room.room_id().to_string();
+        let ts = {
+            let mut identity = self.identity.lock().expect("identity lock");
+            identity.timestamp_for(&room_id, event.event_id.as_str(), origin_ms)
+        };
+
+        let attachments = attachment_of(&event.content.msgtype, &room_id, event.event_id.as_str())
+            .into_iter()
+            .collect();
+        let incoming = Incoming {
+            room_id,
+            group,
+            peer,
+            sender: event.sender.to_string(),
+            sender_name,
+            ts_ms: ts,
+            body: body_of(&event.content.msgtype),
+            attachments,
+            own,
+        };
+        let envelope = incoming.to_envelope()?;
+        Some(protocol::notification("receive", json!({"envelope": envelope})).to_string())
+    }
+
+    /// Registers the handlers that push messages out. Called after the first
+    /// sync, so an old history is not replayed as new messages.
+    fn register_handlers(&self, out: mpsc::Sender<String>) {
+        let session = self.clone();
+        self.client.add_event_handler(move |event: OriginalSyncRoomMessageEvent, room: Room| {
+            let session = session.clone();
+            let out = out.clone();
+            async move {
+                if let Some(line) = session.notification_for(&room, &event).await {
+                    let _ = out.send(line).await;
+                }
+            }
+        });
+    }
+
+    // ---- the JSON-RPC methods -----------------------------------------
+
+    pub async fn handle(&self, request: &Request) -> Value {
+        let params = request.params.as_object().cloned().unwrap_or_default();
+        let result = match request.method.as_str() {
+            "send" => self.send(&params).await,
+            "listContacts" => self.list_contacts().await,
+            "listGroups" => self.list_groups().await,
+            "getAvatar" => self.get_avatar(&params).await,
+            "getAttachment" => self.get_attachment(&params).await,
+            "sendReceipt" => self.send_receipt(&params).await,
+            "sendTyping" => self.send_typing(&params).await,
+            // Signal-specific: a Matrix device is verified, it has no safety
+            // number that could be compared.
+            "listIdentities" => Ok(json!([])),
+            "downloadAttachment" => self.get_attachment(&params).await,
+            other => Err(fail(format!(
+                "corvus-matrix does not support \"{other}\" yet"
+            ))),
+        };
+        match result {
+            Ok(value) => protocol::response(&request.id, value),
+            Err(message) => protocol::error(&request.id, message),
+        }
+    }
+
+    async fn send(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let room = self.room_for(params).await?;
+        let text = params.get("message").and_then(Value::as_str).unwrap_or("").to_owned();
+        let room_id = room.room_id().to_string();
+        let mut last_event: Option<OwnedEventId> = None;
+
+        if !text.trim().is_empty() {
+            let mut content = RoomMessageEventContent::text_plain(&text);
+            if let Some(reply_ts) = params.get("quoteTimestamp").and_then(Value::as_i64) {
+                let target = {
+                    let identity = self.identity.lock().expect("identity lock");
+                    identity.event_for(&room_id, reply_ts).map(str::to_owned)
+                };
+                if let Some(target) = target {
+                    if let Ok(event_id) = EventId::parse(&target) {
+                        content.relates_to =
+                            Some(Relation::Reply(Reply::new(InReplyTo::new(event_id))));
+                    }
+                }
+            }
+            let answer = room
+                .send(content)
+                .await
+                .map_err(|e| fail(format!("the message was not sent: {e}")))?;
+            last_event = Some(answer.response.event_id);
+        }
+
+        if let Some(attachments) = params.get("attachments").and_then(Value::as_array) {
+            for path in attachments.iter().filter_map(Value::as_str) {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".to_owned());
+                let bytes = std::fs::read(path).map_err(|e| fail(format!("cannot read {name}: {e}")))?;
+                let content_type = mime_for(&name);
+                let answer = room
+                    .send_attachment(name, &content_type, bytes, AttachmentConfig::new())
+                    .await
+                    .map_err(|e| fail(format!("{path} was not sent: {e}")))?;
+                last_event = Some(answer.event_id);
+            }
+        }
+
+        let Some(event_id) = last_event else {
+            return Err(fail("nothing to send"));
+        };
+        // Corvus refers to the message by a timestamp from now on; remember which
+        // event that is, so a quote or a read receipt finds it later.
+        let now = now_ms();
+        let ts = {
+            let mut identity = self.identity.lock().expect("identity lock");
+            identity.timestamp_for(&room_id, event_id.as_str(), now)
+        };
+        Ok(json!({"timestamp": ts}))
+    }
+
+    async fn list_contacts(&self) -> Result<Value, String> {
+        let me = self.client.user_id().map(|user| user.to_owned());
+        let mut contacts = Vec::new();
+        for room in self.client.joined_rooms() {
+            if room.state() != matrix_sdk::RoomState::Joined || self.is_group(&room).await {
+                continue;
+            }
+            let Ok(members) = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await else { continue };
+            for member in members {
+                if Some(member.user_id()) == me.as_deref() {
+                    continue;
+                }
+                let id = member.user_id().to_string();
+                let name = member.name().to_owned();
+                contacts.push(json!({
+                    "number": "",
+                    "uuid": id,
+                    "name": name,
+                    "profileName": name,
+                    "isBlocked": false,
+                    "isHidden": false,
+                    "isArchived": false,
+                    "isContact": true,
+                    "messageExpirationTime": 0,
+                }));
+            }
+        }
+        Ok(Value::Array(contacts))
+    }
+
+    async fn list_groups(&self) -> Result<Value, String> {
+        let mut groups = Vec::new();
+        for room in self.client.joined_rooms() {
+            if room.state() != matrix_sdk::RoomState::Joined || !self.is_group(&room).await {
+                continue;
+            }
+            let id = room.room_id().to_string();
+            let name = room.name().unwrap_or_else(|| id.clone());
+            groups.push(json!({
+                "id": id,
+                "name": name,
+                "isMember": true,
+                "isBlocked": false,
+                "isArchived": false,
+                "isAdmin": false,
+                "messageExpirationTime": 0,
+                "members": [],
+            }));
+        }
+        Ok(Value::Array(groups))
+    }
+
+    async fn get_avatar(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        if let Some(room_id) = self.room_id_of(params) {
+            let id = RoomId::parse(&room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
+            let room = self.client.get_room(&id).ok_or_else(|| fail("unknown room"))?;
+            return match room.avatar(MediaFormat::File).await {
+                Ok(Some(bytes)) => Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})),
+                _ => Err(fail("no avatar")),
+            };
+        }
+        let key = params
+            .get("contact")
+            .or_else(|| params.get("profile"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("no contact"))?;
+        let user = UserId::parse(key).map_err(|_| fail(format!("not a user id: {key}")))?;
+        let Some(room) = self.direct_room_with(&user).await else { return Err(fail("no avatar")) };
+        let member = room.get_member_no_sync(&user).await.ok().flatten();
+        let Some(uri) = member.and_then(|m| m.avatar_url().map(|uri| uri.to_string())) else {
+            return Err(fail("no avatar"));
+        };
+        let bytes = self.download(&uri).await?;
+        Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+    }
+
+    async fn get_attachment(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let id = params
+            .get("id")
+            .or_else(|| params.get("attachmentId"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| fail("no attachment id"))?;
+        let bytes = self.download(id).await?;
+        Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}) )
+    }
+
+    /// Downloads the bytes behind an attachment id.
+    ///
+    /// An id is either the plain `mxc://…` of an avatar or a `mx|<room>|<event>`
+    /// reference to a message. The reference is needed because a file in an
+    /// encrypted room is itself encrypted: its key is in the message, so the
+    /// message has to be read again to decrypt the file.
+    async fn download(&self, id: &str) -> Result<Vec<u8>, String> {
+        let source = match id.strip_prefix("mx|") {
+            Some(reference) => {
+                let (room_id, event_id) = reference
+                    .split_once('|')
+                    .ok_or_else(|| fail(format!("bad attachment id {id}")))?;
+                self.source_of_event(room_id, event_id).await?
+            }
+            None => MediaSource::Plain(matrix_sdk::ruma::OwnedMxcUri::from(id)),
+        };
+        self.client
+            .media()
+            .get_media_content(
+                &MediaRequestParameters { source, format: MediaFormat::File },
+                false,
+            )
+            .await
+            .map_err(|e| fail(format!("cannot download {id}: {e}")))
+    }
+
+    /// The file source of one message, read from the room again. This works for
+    /// a plain `mxc://` file and for an encrypted one, because the event content
+    /// carries the key and hashes that decrypting needs.
+    async fn source_of_event(&self, room_id: &str, event_id: &str) -> Result<MediaSource, String> {
+        let room_id = RoomId::parse(room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
+        let room = self
+            .client
+            .get_room(&room_id)
+            .ok_or_else(|| fail(format!("unknown room {room_id}")))?;
+        let event_id = EventId::parse(event_id).map_err(|_| fail(format!("not an event id: {event_id}")))?;
+        let event = room
+            .event(&event_id, None)
+            .await
+            .map_err(|e| fail(format!("cannot read the message: {e}")))?;
+        // The raw event is already decrypted when the server handed out the key.
+        let seen: AnySyncTimelineEvent = event
+            .kind
+            .raw()
+            .deserialize()
+            .map_err(|e| fail(format!("cannot read the message: {e}")))?;
+        let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(message)) = seen else {
+            return Err(fail("that event is not a message"));
+        };
+        let original = message.as_original().ok_or_else(|| fail("that message is not available"))?;
+        source_of(&original.content.msgtype)
+            .cloned()
+            .ok_or_else(|| fail("that message has no file"))
+    }
+
+    async fn send_receipt(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        // Corvus names the author, not the room: a receipt marks the messages of
+        // one person as read. The room comes from the timestamp map.
+        let timestamps: Vec<i64> = param_array(params, &["targetTimestamps", "timestamps"]);
+        for ts in timestamps {
+            let located = {
+                let identity = self.identity.lock().expect("identity lock");
+                identity.locate(ts)
+            };
+            let Some((room_id, event)) = located else { continue };
+            let Ok(room_id) = RoomId::parse(&room_id) else { continue };
+            let Some(room) = self.client.get_room(&room_id) else { continue };
+            let Ok(event_id) = EventId::parse(&event) else { continue };
+            room.send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, event_id)
+                .await
+                .map_err(|e| fail(format!("cannot send the read receipt: {e}")))?;
+        }
+        Ok(json!({}))
+    }
+
+    async fn send_typing(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let room = self.room_for(params).await?;
+        // `stop` is the field Corvus sends; `typing` is accepted as well.
+        let typing = match params.get("stop").and_then(Value::as_bool) {
+            Some(stop) => !stop,
+            None => params.get("typing").and_then(Value::as_bool).unwrap_or(true),
+        };
+        room.typing_notice(typing)
+            .await
+            .map_err(|e| fail(format!("cannot send the typing notice: {e}")))?;
+        Ok(json!({}))
+    }
+
+    /// One JSON-RPC session: the stdin loop, the sync loop and the stdout
+    /// writer. Runs until stdin is closed.
+    pub async fn serve(self) -> Result<(), String> {
+        let (out, mut writer_rx) = mpsc::channel::<String>(1024);
+        let writer = tokio::spawn(async move {
+            let mut stdout = tokio::io::stdout();
+            while let Some(line) = writer_rx.recv().await {
+                if stdout.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdout.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                let _ = stdout.flush().await;
+            }
+        });
+
+        // The first sync fills the room list and remembers where "now" is. It
+        // runs before the handlers exist, so old messages are not replayed into
+        // a chat that already has them.
+        self.client
+            .sync_once(SyncSettings::default())
+            .await
+            .map_err(|e| fail(format!("the first sync failed: {e}")))?;
+
+        self.register_handlers(out.clone());
+
+        // Corvus ends the session by closing stdin. That has to stop the sync
+        // loop too, or the process would outlive its parent.
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stdin_session = self.clone();
+        let stdin_out = out.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(tokio::io::stdin()).lines();
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        match protocol::parse_request(&line) {
+                            Ok(request) => {
+                                let session = stdin_session.clone();
+                                let answer_out = stdin_out.clone();
+                                // Each call runs on its own: a slow upload must
+                                // not hold back a "typing" or a second message.
+                                tokio::spawn(async move {
+                                    let answer = session.handle(&request).await;
+                                    let _ = answer_out.send(answer.to_string()).await;
+                                });
+                            }
+                            Err(message) => {
+                                let _ = stdin_out.send(protocol::error(&None, message).to_string()).await;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            let _ = stop_tx.send(());
+        });
+
+        let settings = SyncSettings::default().timeout(Duration::from_secs(30));
+        tokio::select! {
+            _ = stop_rx => {}
+            result = self.client.sync(settings) => {
+                if let Err(error) = result {
+                    eprintln!("corvus-matrix: sync stopped: {error}");
+                }
+            }
+        }
+        // Releasing the client releases the event handlers, and with them the
+        // last senders of the writer channel, so the writer can finish.
+        drop(self);
+        drop(out);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+        Ok(())
+    }
+
+}
+
+/// The text of a Matrix message, for the envelope's `message` field.
+fn body_of(msgtype: &MessageType) -> String {
+    match msgtype {
+        MessageType::Text(text) => text.body.clone(),
+        MessageType::Emote(text) => text.body.clone(),
+        MessageType::Notice(text) => text.body.clone(),
+        // A caption, or the file name when there is no caption: Corvus shows it
+        // above the attachment row.
+        other => other.body().to_owned(),
+    }
+}
+
+/// The file source of a message, for a plain or an encrypted file.
+fn source_of(msgtype: &MessageType) -> Option<&MediaSource> {
+    match msgtype {
+        MessageType::Image(image) => Some(&image.source),
+        MessageType::Audio(audio) => Some(&audio.source),
+        MessageType::Video(video) => Some(&video.source),
+        MessageType::File(file) => Some(&file.source),
+        _ => None,
+    }
+}
+
+/// The attachment of a Matrix message, in the envelope's shape.
+///
+/// The id is `mx|<room>|<event>`, not the plain `mxc://` uri: the download needs
+/// the message, because the key of an encrypted file lives in it.
+fn attachment_of(msgtype: &MessageType, room_id: &str, event_id: &str) -> Option<Attachment> {
+    let (info_type, filename, size) = match msgtype {
+        MessageType::Image(image) => (
+            image.info.as_ref().and_then(|info| info.mimetype.clone()),
+            Some(image.filename.clone().unwrap_or_else(|| image.body.clone())),
+            image.info.as_ref().and_then(|info| info.size),
+        ),
+        MessageType::Audio(audio) => (
+            audio.info.as_ref().and_then(|info| info.mimetype.clone()),
+            Some(audio.body.clone()),
+            audio.info.as_ref().and_then(|info| info.size),
+        ),
+        MessageType::Video(video) => (
+            video.info.as_ref().and_then(|info| info.mimetype.clone()),
+            Some(video.filename.clone().unwrap_or_else(|| video.body.clone())),
+            video.info.as_ref().and_then(|info| info.size),
+        ),
+        MessageType::File(file) => (
+            file.info.as_ref().and_then(|info| info.mimetype.clone()),
+            Some(file.filename.clone().unwrap_or_else(|| file.body.clone())),
+            file.info.as_ref().and_then(|info| info.size),
+        ),
+        _ => return None,
+    };
+    source_of(msgtype)?;
+    Some(Attachment {
+        id: format!("mx|{room_id}|{event_id}"),
+        content_type: info_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
+        filename: filename.unwrap_or_else(|| "file".to_owned()),
+        size: size.map(i64::from).unwrap_or(0),
+    })
+}
+
+/// The first name in a request that carries a string, either directly
+/// (`"groupId": "!a:b"`) or as the first item of a list
+/// (`"recipients": ["@a:b"]`).
+fn param<'a>(params: &'a Map<String, Value>, names: &[&str]) -> Option<&'a str> {
+    for name in names {
+        match params.get(*name) {
+            Some(Value::String(text)) if !text.is_empty() => return Some(text),
+            Some(Value::Array(list)) => {
+                if let Some(text) = list.first().and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Every number in the first named list, or in the second one.
+fn param_array(params: &Map<String, Value>, names: &[&str]) -> Vec<i64> {
+    for name in names {
+        if let Some(list) = params.get(*name).and_then(Value::as_array) {
+            return list.iter().filter_map(Value::as_i64).collect();
+        }
+    }
+    Vec::new()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+/// A content type from the file name. Matrix stores the type the sender chose,
+/// so an unknown one falls back to a generic download rather than a wrong preview.
+fn mime_for(name: &str) -> mime::Mime {
+    let lower = name.to_ascii_lowercase();
+    let extension = lower.rsplit('.').next().unwrap_or("");
+    let known = match extension {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    };
+    known.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM)
+}
+
+/// `corvus-matrix login --homeserver <url> --user <id>`
+pub fn login(args: &[String]) -> Result<(), String> {
+    let homeserver = flag(args, "--homeserver")
+        .or_else(|| std::env::var("CORVUS_MATRIX_HOMESERVER").ok())
+        .ok_or("usage: corvus-matrix login --homeserver https://matrix.example.org --user @you:example.org")?;
+    let account = flag(args, "--user").ok_or("login needs --user")?;
+    let password = flag(args, "--password")
+        .or_else(|| std::env::var("CORVUS_MATRIX_PASSWORD").ok())
+        .or_else(ask_password);
+
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(format!("cannot start the runtime: {e}")))?;
+    runtime.block_on(async move {
+        if accounts::session_json(&account).is_some() {
+            println!("{account} is already linked");
+            return Ok(());
+        }
+        let password = password.ok_or("login needs a password (CORVUS_MATRIX_PASSWORD or --password)")?;
+        let client = connect(&account, &homeserver).await?;
+        let response = client
+            .matrix_auth()
+            .login_username(&account, &password)
+            .initial_device_display_name("Corvus")
+            .send()
+            .await
+            .map_err(|e| fail(format!("login failed: {e}")))?;
+        // The SDK does not write the login into the store itself, so it is kept
+        // next to it. Without this file every start would need the password.
+        let session = client
+            .matrix_auth()
+            .session()
+            .ok_or("the homeserver returned no session")?;
+        let json = serde_json::to_string(&session)
+            .map_err(|e| fail(format!("cannot encode the session: {e}")))?;
+        accounts::remember(&response.user_id.to_string(), &homeserver)
+            .map_err(|e| fail(format!("cannot record the account: {e}")))?;
+        accounts::set_session_json(&response.user_id.to_string(), &json)
+            .map_err(|e| fail(format!("cannot save the login: {e}")))?;
+        accounts::set_store_plain(&response.user_id.to_string(), store_passphrase().is_none())
+            .map_err(|e| fail(format!("cannot record the store type: {e}")))?;
+        // The first sync can take a while on a big account; it is not needed for
+        // the login itself, so it is left to the first start.
+        println!("linked {}", response.user_id);
+        Ok(())
+    })
+}
+
+fn ask_password() -> Option<String> {
+    eprint!("Matrix password for this account: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).ok()?;
+    let password = line.trim_end_matches(['\r', '\n']).to_owned();
+    if password.is_empty() {
+        None
+    } else {
+        Some(password)
+    }
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    let index = args.iter().position(|arg| arg == name)?;
+    args.get(index + 1).cloned()
+}
+
+/// `corvus-matrix logout -a <account>`
+pub fn logout(args: &[String]) -> Result<(), String> {
+    let account = flag(args, "-a")
+        .or_else(|| flag(args, "--user"))
+        .ok_or("logout needs -a <account>")?;
+    let dir = accounts::account_dir(&account);
+    if !dir.exists() {
+        return Err(fail(format!("{account} is not linked")));
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| fail(format!("cannot remove {}: {e}", dir.display())))?;
+    println!("unlinked {account}");
+    Ok(())
+}
+
+/// `corvus-matrix -a <account> jsonRpc`
+pub fn daemon(account: &str) -> Result<(), String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(format!("cannot start the runtime: {e}")))?;
+    runtime.block_on(async move {
+        let session = Session::open(account).await?;
+        session.serve().await
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_known_extension_gets_its_content_type() {
+        assert_eq!(mime_for("photo.PNG").essence_str(), "image/png");
+        assert_eq!(mime_for("song.mp3").essence_str(), "audio/mpeg");
+        assert_eq!(mime_for("archive.unknown").essence_str(), "application/octet-stream");
+        assert_eq!(mime_for("no-extension").essence_str(), "application/octet-stream");
+    }
+
+    #[test]
+    fn text_messages_keep_their_body() {
+        let content = RoomMessageEventContent::text_plain("hello");
+        assert_eq!(body_of(&content.msgtype), "hello");
+        assert!(attachment_of(&content.msgtype, "!r:s", "$e").is_none());
+    }
+
+    #[test]
+    fn an_encrypted_image_gets_a_reference_that_carries_the_key_source() {
+        // An encrypted file has no plain `mxc://` uri of its own, so the id has
+        // to point at the message that holds the key.
+        let event = json!({
+            "msgtype": "m.image",
+            "body": "photo.jpg",
+            "file": {
+                "url": "mxc://example.org/abc",
+                "key": {
+                    "kty": "oct",
+                    "key_ops": ["encrypt", "decrypt"],
+                    "alg": "A256CTR",
+                    "k": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "ext": true
+                },
+                "iv": "AAAAAAAAAAAAAAAAAAAAAA",
+                "hashes": { "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+                "v": "v2"
+            },
+            "info": { "mimetype": "image/jpeg", "size": 1234 }
+        });
+        let content: RoomMessageEventContent =
+            serde_json::from_value(event).expect("a valid encrypted image event");
+        let attachment = attachment_of(&content.msgtype, "!room:example.org", "$event")
+            .expect("the image is an attachment");
+        assert_eq!(attachment.id, "mx|!room:example.org|$event");
+        assert_eq!(attachment.content_type, "image/jpeg");
+        assert_eq!(attachment.filename, "photo.jpg");
+        assert_eq!(attachment.size, 1234);
+    }
+
+    #[test]
+    fn a_flag_reads_the_next_argument() {
+        let args: Vec<String> = ["--user", "@a:b", "-a", "@c:d"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(flag(&args, "--user").as_deref(), Some("@a:b"));
+        assert_eq!(flag(&args, "-a").as_deref(), Some("@c:d"));
+        assert_eq!(flag(&args, "--missing"), None);
+    }
+}

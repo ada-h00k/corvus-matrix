@@ -1,0 +1,7 @@
+# Cargo build output
+/target/
+
+# Local editor and tool files
+.vscode/
+.idea/
+*.patch

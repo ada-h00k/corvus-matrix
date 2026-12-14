@@ -1,0 +1,191 @@
+//! The receive envelope.
+//!
+//! Corvus reads one envelope shape, defined by `corvus-core`'s
+//! `domain/envelope.rs` and by `src/Envelope.cpp`: a `dataMessage` with a
+//! `message`, an optional `groupInfo` and optional `attachments`, or a
+//! `syncMessage.sentMessage` for a message our own other device sent.
+//!
+//! corvus-matrix writes the same shape from Matrix events. Reading the comments
+//! in `crates/corvus-core/src/domain/envelope.rs` next to this file is the fastest
+//! way to see what each field is for. Nothing here talks to the network or to
+//! the SDK, so the mapping is unit tested without a homeserver.
+
+use serde_json::{json, Value};
+
+/// One attachment, in the shape the envelope carries.
+#[derive(Debug, Default, Clone)]
+pub struct Attachment {
+    /// For Matrix this is the `mxc://` uri the media is stored under.
+    pub id: String,
+    pub content_type: String,
+    pub filename: String,
+    pub size: i64,
+}
+
+/// A message that arrived (or that another device of ours sent).
+#[derive(Debug, Default)]
+pub struct Incoming {
+    pub room_id: String,
+    /// A group room. A direct room carries no `groupInfo` at all, which is what
+    /// makes Corvus give it the peer's id as the conversation key.
+    pub group: bool,
+    /// The other person, for a direct room. Only needed for our own messages:
+    /// Corvus builds the key of an outgoing direct message from it.
+    pub peer: Option<String>,
+    pub sender: String,
+    pub sender_name: String,
+    pub ts_ms: i64,
+    pub body: String,
+    pub attachments: Vec<Attachment>,
+    /// Sent by this account (another device, or a replay of our own send).
+    pub own: bool,
+}
+
+impl Incoming {
+    /// The envelope Corvus parses. An empty body with no attachment is not a
+    /// message at all (a read marker, a key change), and returns `None`.
+    pub fn to_envelope(&self) -> Option<Value> {
+        if self.body.trim().is_empty() && self.attachments.is_empty() {
+            return None;
+        }
+
+        let mut data = json!({
+            "timestamp": self.ts_ms,
+            "message": self.body,
+            "expiresInSeconds": 0,
+        });
+        if self.group {
+            data["groupInfo"] = json!({"groupId": self.room_id});
+        }
+        if !self.attachments.is_empty() {
+            data["attachments"] = Value::Array(
+                self.attachments
+                    .iter()
+                    .map(|attachment| {
+                        json!({
+                            "id": attachment.id,
+                            "contentType": attachment.content_type,
+                            "filename": attachment.filename,
+                            "size": attachment.size,
+                            "width": 0,
+                            "height": 0,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+
+        if self.own {
+            // Our own message, seen from another device: Corvus treats it like a
+            // sent message and places it in the chat it was sent to.
+            let mut sent = json!({
+                "timestamp": self.ts_ms,
+                "destinationNumber": self.peer.clone().unwrap_or_default(),
+            });
+            if self.group {
+                sent["groupInfo"] = json!({"groupId": self.room_id});
+            }
+            sent["dataMessage"] = data;
+            return Some(json!({
+                "sourceUuid": self.sender,
+                "source": self.sender,
+                "timestamp": self.ts_ms,
+                "syncMessage": {"sentMessage": sent},
+            }));
+        }
+
+        Some(json!({
+            "sourceUuid": self.sender,
+            "source": self.sender,
+            "sourceName": self.sender_name,
+            "timestamp": self.ts_ms,
+            "dataMessage": data,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn direct() -> Incoming {
+        Incoming {
+            room_id: "!room:example.org".into(),
+            group: false,
+            peer: None,
+            sender: "@alice:example.org".into(),
+            sender_name: "Alice".into(),
+            ts_ms: 1_700_000_000_000,
+            body: "hello".into(),
+            attachments: Vec::new(),
+            own: false,
+        }
+    }
+
+    #[test]
+    fn a_direct_message_has_no_group_and_keeps_the_sender() {
+        let envelope = direct().to_envelope().expect("a message");
+        assert_eq!(envelope["sourceUuid"], json!("@alice:example.org"));
+        assert_eq!(envelope["sourceName"], json!("Alice"));
+        assert_eq!(envelope["timestamp"], json!(1_700_000_000_000i64));
+        assert_eq!(envelope["dataMessage"]["message"], json!("hello"));
+        assert!(envelope["dataMessage"].get("groupInfo").is_none());
+    }
+
+    #[test]
+    fn a_group_message_carries_the_room_id() {
+        let mut message = direct();
+        message.group = true;
+        message.body = "hi all".into();
+        let envelope = message.to_envelope().expect("a message");
+        assert_eq!(envelope["dataMessage"]["groupInfo"]["groupId"], json!("!room:example.org"));
+    }
+
+    #[test]
+    fn an_attachment_only_message_is_kept() {
+        let mut message = direct();
+        message.body = String::new();
+        message.attachments.push(Attachment {
+            id: "mxc://example.org/abc".into(),
+            content_type: "image/png".into(),
+            filename: "cat.png".into(),
+            size: 1234,
+        });
+        let envelope = message.to_envelope().expect("an image message");
+        let attachment = &envelope["dataMessage"]["attachments"][0];
+        assert_eq!(attachment["id"], json!("mxc://example.org/abc"));
+        assert_eq!(attachment["contentType"], json!("image/png"));
+        assert_eq!(attachment["size"], json!(1234));
+    }
+
+    #[test]
+    fn an_empty_event_is_not_a_message() {
+        let mut message = direct();
+        message.body = "   ".into();
+        assert!(message.to_envelope().is_none());
+    }
+
+    #[test]
+    fn our_own_message_becomes_a_sent_message() {
+        let mut message = direct();
+        message.own = true;
+        message.sender = "@me:example.org".into();
+        message.peer = Some("@alice:example.org".into());
+        let envelope = message.to_envelope().expect("a message");
+        assert_eq!(
+            envelope["syncMessage"]["sentMessage"]["destinationNumber"],
+            json!("@alice:example.org")
+        );
+        assert_eq!(envelope["syncMessage"]["sentMessage"]["dataMessage"]["message"], json!("hello"));
+        assert!(envelope["dataMessage"].is_null(), "not a plain dataMessage");
+    }
+
+    #[test]
+    fn our_own_group_message_keeps_the_room() {
+        let mut message = direct();
+        message.own = true;
+        message.group = true;
+        let sent = &message.to_envelope().expect("a message")["syncMessage"]["sentMessage"];
+        assert_eq!(sent["groupInfo"]["groupId"], json!("!room:example.org"));
+    }
+}

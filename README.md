@@ -1,0 +1,141 @@
+# corvus-matrix
+
+The Matrix backend for [Corvus](https://github.com/ada-h00k/Corvus). It is a
+separate program: Corvus
+starts it, talks to it over the same line protocol it uses for `corvus-cli`, and
+shows the Matrix chats next to the Signal chats. Installing it is optional — a
+Corvus without `corvus-matrix` is a Signal client, exactly as before.
+
+```
+Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
+             └──────────────────────────────▶  corvus-matrix  (Matrix)
+```
+
+## What works in 0.1
+
+| Area | State |
+| --- | --- |
+| Log in with a Matrix account, session survives restarts | yes |
+| Encrypted rooms (Olm/Megolm through the Matrix Rust SDK) | yes |
+| Direct chats and group rooms | yes |
+| Text messages, replies (as quotes) | yes |
+| Send and receive files, images, audio, video, also in encrypted rooms | yes |
+| Avatars for people and rooms | yes |
+| Read receipts and typing notices | yes |
+| Reactions, edits, deletes, polls, pins, stickers | no |
+| View Once, disappearing messages, safety numbers, history import | no — these do not exist in Matrix |
+| Device verification, key backup | no, yet: a new device is not verified |
+
+A feature Corvus asks for that is not in the list above is answered with an
+error, not with a silent no-op, so the chat shows the failure instead of a
+message that never arrived.
+
+## Build
+
+```sh
+cargo build --release
+# -> target/release/corvus-matrix
+```
+
+Rust 1.85 or newer. The Matrix SDK is linked in, so the first build takes a few
+minutes; the Qt program is not affected by that.
+
+## Use
+
+1. Put `corvus-matrix` somewhere on your `PATH`, or remember its full path.
+2. Link an account:
+
+   ```sh
+   corvus-matrix login --homeserver https://matrix.example.org --user @you:example.org
+   ```
+
+   The password is asked on the terminal, or read from `CORVUS_MATRIX_PASSWORD`.
+3. In Corvus: **Settings → Advanced → Backend program → Choose …**, pick
+   `corvus-matrix`, then **Reconnect**. Use the same dialog to switch back to
+   `corvus-cli`.
+
+`corvus-matrix -o json listAccounts` shows the linked accounts, `logout -a
+@you:example.org` removes one and its local data.
+
+## Where the data lives
+
+```
+$XDG_DATA_HOME/corvus-matrix/accounts/<hash>/
+  account          the Matrix user id
+  homeserver       the homeserver URL
+  store/           the SDK state store: rooms, members, crypto keys, message cache
+  identity.json    timestamp ↔ event id, for quotes and read receipts
+  session.json     the login: user id, device id, access token (mode 0600)
+```
+
+The directory name is a hash, so the path does not repeat who the account talks
+to. When Corvus starts the backend it passes the secret that unlocks its own
+history in `CORVUS_CLI_SECRET`; `corvus-matrix` uses the same secret as the
+passphrase of the SQLite store, so the rooms, messages and crypto keys are
+encrypted at rest with the same unlock as the chat history. Without Corvus (a
+manual `login` from a terminal), the store stays unencrypted and relies on the
+file permissions of the data directory; the account keeps that choice, because
+a SQLite store cannot change its passphrase later. `logout` and a new `login`
+from inside Corvus (which passes the secret) encrypts it.
+
+`session.json` holds the access token and is not covered by that passphrase: it
+is written owner-read-write only (0600), which is the same protection the other
+Matrix command line clients use. A token that leaks can be made useless by
+revoking the device in the homeserver's own account settings.
+
+## The protocol
+
+`corvus-matrix` implements the `corvus-cli` protocol as Corvus uses it today:
+
+```
+corvus-matrix --version                        # "corvus-matrix 0.1.0"
+corvus-matrix describe                         # identity + capabilities as JSON
+corvus-matrix -o json listAccounts             # [{"number": "@you:example.org"}]
+corvus-matrix -a @you:example.org jsonRpc      # the session
+```
+
+In `jsonRpc`, one request per line:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"send","params":{"recipient":["@alice:example.org"],"message":"hi"}}
+{"jsonrpc":"2.0","id":1,"result":{"timestamp":1700000000000}}
+```
+
+Incoming messages are pushed as notifications:
+
+```json
+{"jsonrpc":"2.0","method":"receive","params":{"envelope":{"sourceUuid":"@alice:example.org","sourceName":"Alice","timestamp":1700000000000,"dataMessage":{"message":"hi"}}}}
+```
+
+The envelope is the shape `crates/corvus-core/src/domain/envelope.rs` parses, so
+Corvus needs no change for a new message. Implemented methods: `send`,
+`listContacts`, `listGroups`, `getAvatar`, `getAttachment`, `downloadAttachment`,
+`sendReceipt`, `sendTyping`, `listIdentities` (always empty: a Matrix device is
+verified, it has no safety number).
+
+`describe` is the handshake the plan in the Corvus repository
+(`docs/MULTIMESSENGER.md`) describes. Corvus 1.9 still decides features from the
+version line, so `corvus-matrix` reports `0.1.0` and an empty Signal version,
+which turns the Signal-only controls off.
+
+## Known limits
+
+* One account per process, one backend at a time in Corvus. Several accounts at
+  once is the next step (see the plan).
+* The chat history of both backends is still one encrypted file
+  (`history.corvus`). Signal and Matrix keys cannot collide (`+…`, `g:…` vs.
+  `@…`, `!…`), so nothing is lost, but a switch shows both histories until the
+  per-account store from the plan is in place.
+* No device verification, so other clients show this device as unverified.
+* `logout` deletes the local data. It does not revoke the device on the
+  homeserver — that is done in the account settings of the homeserver.
+
+## Tests
+
+```sh
+cargo test
+```
+
+Unit tests cover the envelope shape, the timestamp map, the JSON-RPC framing and
+the account directory. They do not cover the network: a run against a real
+homeserver needs an account and is not part of `cargo test`.

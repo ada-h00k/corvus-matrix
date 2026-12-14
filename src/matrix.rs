@@ -16,14 +16,19 @@ use matrix_sdk::config::SyncSettings;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::{MessagesOptions, Room};
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoomRequest, RoomPreset};
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
 use matrix_sdk::ruma::events::relation::{InReplyTo, Reply};
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
 };
 use matrix_sdk::ruma::events::room::MediaSource;
-use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, RoomId, UInt, UserId};
+use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent};
+use matrix_sdk::ruma::{
+    EventId, OwnedEventId, OwnedServerName, OwnedUserId, RoomId, RoomOrAliasId, ServerName, UInt,
+    UserId,
+};
 use matrix_sdk::Client;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -332,6 +337,9 @@ impl Session {
             "getAvatar" => self.get_avatar(&params).await,
             "getProfile" => self.get_profile().await,
             "updateProfile" => self.update_profile(&params).await,
+            "createDirectRoom" => self.create_direct_room(&params).await,
+            "createRoom" => self.create_group(&params).await,
+            "joinRoom" => self.join_group(&params).await,
             "getAttachment" => self.get_attachment(&params).await,
             "sendReceipt" => self.send_receipt(&params).await,
             "sendTyping" => self.send_typing(&params).await,
@@ -455,6 +463,92 @@ impl Session {
             }));
         }
         Ok(Value::Array(groups))
+    }
+
+    /// Starts the direct chat with one user.
+    ///
+    /// An existing direct room is reused, so a chat that already runs does not
+    /// get a second room. The room is encrypted from the start, like every room
+    /// this backend creates.
+    async fn create_direct_room(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let raw = param(params, &["userId", "recipient"]).ok_or_else(|| fail("no user id"))?;
+        let user = UserId::parse(raw).map_err(|_| fail(format!("not a user id: {raw}")))?;
+        if self.client.user_id() == Some(user.as_ref()) {
+            return Err(fail("this is your own account"));
+        }
+        let room = match self.direct_room_with(&user).await {
+            Some(room) => room,
+            None => self
+                .client
+                .create_dm(&user)
+                .await
+                .map_err(|e| fail(format!("cannot start a chat with {raw}: {e}")))?,
+        };
+        Ok(json!({"roomId": room.room_id().to_string()}))
+    }
+
+    /// Creates a group: a private and encrypted room, with the people invited.
+    async fn create_group(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| fail("the group needs a name"))?;
+        let mut invite = Vec::new();
+        if let Some(list) = params.get("invite").and_then(Value::as_array) {
+            for raw in list.iter().filter_map(Value::as_str).map(str::trim) {
+                if raw.is_empty() {
+                    continue;
+                }
+                let user = UserId::parse(raw).map_err(|_| fail(format!("not a user id: {raw}")))?;
+                invite.push(user);
+            }
+        }
+        let mut request = CreateRoomRequest::new();
+        request.name = Some(name.to_owned());
+        request.topic = params
+            .get("topic")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|topic| !topic.is_empty())
+            .map(str::to_owned);
+        request.invite = invite;
+        request.preset = Some(RoomPreset::PrivateChat);
+        // A room without encryption could never be made encrypted later, so
+        // every group starts encrypted.
+        request.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(RoomEncryptionEventContent::with_recommended_defaults())
+                .to_raw_any(),
+        ];
+        let room = self
+            .client
+            .create_room(request)
+            .await
+            .map_err(|e| fail(format!("cannot create the group: {e}")))?;
+        Ok(json!({"roomId": room.room_id().to_string()}))
+    }
+
+    /// Joins a room the account was invited to, from an id, an alias or a link.
+    async fn join_group(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let raw = param(params, &["roomId", "identifier", "link"])
+            .ok_or_else(|| fail("no room id, alias or link"))?
+            .trim();
+        let target = room_target(raw)
+            .ok_or_else(|| fail("not a room id, a room alias or a matrix.to link"))?;
+        let id = RoomOrAliasId::parse(&target).map_err(|_| fail(format!("not a room id: {target}")))?;
+        // The server name of the target is what a federated room needs as `via`.
+        let servers: Vec<OwnedServerName> = target
+            .rsplit_once(':')
+            .and_then(|(_, server)| ServerName::parse(server).ok())
+            .map(|server| vec![server.to_owned()])
+            .unwrap_or_default();
+        let room = self
+            .client
+            .join_room_by_id_or_alias(&id, &servers)
+            .await
+            .map_err(|e| fail(format!("cannot join the group: {e}")))?;
+        Ok(json!({"roomId": room.room_id().to_string()}))
     }
 
     async fn get_avatar(&self, params: &Map<String, Value>) -> Result<Value, String> {
@@ -820,6 +914,33 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The room id or alias inside what a user pastes.
+///
+/// Accepts a bare id (`!room:server.org`), an alias (`#room:server.org`), a
+/// `matrix:` link and a `https://matrix.to/#/...` link, with or without the
+/// `?via=...` part a link often carries.
+fn room_target(input: &str) -> Option<String> {
+    let mut text = input.trim();
+    for prefix in ["https://matrix.to/#/", "http://matrix.to/#/", "matrix:"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest;
+            break;
+        }
+    }
+    for prefix in ["roomid/", "r/"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest;
+            break;
+        }
+    }
+    let text = text.split('?').next().unwrap_or(text).trim();
+    if text.starts_with('!') || text.starts_with('#') {
+        Some(text.to_owned())
+    } else {
+        None
+    }
+}
+
 /// A content type from the file name. Matrix stores the type the sender chose,
 /// so an unknown one falls back to a generic download rather than a wrong preview.
 fn mime_for(name: &str) -> mime::Mime {
@@ -1006,6 +1127,23 @@ pub fn daemon(account: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pasted_link_names_its_room() {
+        assert_eq!(room_target("!abc:example.org").as_deref(), Some("!abc:example.org"));
+        assert_eq!(room_target("  #room:example.org ").as_deref(), Some("#room:example.org"));
+        assert_eq!(
+            room_target("https://matrix.to/#/!abc:example.org?via=example.org").as_deref(),
+            Some("!abc:example.org")
+        );
+        assert_eq!(
+            room_target("matrix:roomid/!abc:example.org?via=example.org").as_deref(),
+            Some("!abc:example.org")
+        );
+        // A user link is not a room: the join needs a room id or an alias.
+        assert_eq!(room_target("https://matrix.to/#/@ada:example.org"), None);
+        assert_eq!(room_target(""), None);
+    }
 
     #[test]
     fn a_404_names_the_likely_cause() {

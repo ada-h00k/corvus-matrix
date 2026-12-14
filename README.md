@@ -130,8 +130,14 @@ Incoming messages are pushed as notifications:
 The envelope is the shape `crates/corvus-core/src/domain/envelope.rs` parses, so
 Corvus needs no change for a new message. Implemented methods: `send`,
 `listContacts`, `listGroups`, `getAvatar`, `getAttachment`, `downloadAttachment`,
-`sendReceipt`, `sendTyping`, `listIdentities` (always empty: a Matrix device is
+`sendReceipt`, `sendTyping`, `getProfile`, `updateProfile`, `createDirectRoom`,
+`createRoom`, `joinRoom`, `listIdentities` (always empty: a Matrix device is
 verified, it has no safety number).
+
+`createDirectRoom` reuses the direct room with a user and creates it when there
+is none. `createRoom` makes a private, encrypted group with a name, an optional
+topic and the user ids to invite. `joinRoom` takes a room id, an alias or a
+`matrix.to` link.
 
 `describe` is the handshake the plan in the Corvus repository
 (`docs/MULTIMESSENGER.md`) describes. Corvus 1.9 still decides features from the

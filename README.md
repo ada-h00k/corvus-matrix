@@ -139,3 +139,15 @@ cargo test
 Unit tests cover the envelope shape, the timestamp map, the JSON-RPC framing and
 the account directory. They do not cover the network: a run against a real
 homeserver needs an account and is not part of `cargo test`.
+
+## Working on the code
+
+After a fresh clone, turn on the commit hook once:
+
+```sh
+chmod +x .githooks/commit-msg
+git config core.hooksPath .githooks
+```
+
+It rejects a commit that names an AI coding agent as author, co-author or in the
+message. Nothing else changes about how you commit.

@@ -732,7 +732,13 @@ pub fn login(args: &[String]) -> Result<(), String> {
             .initial_device_display_name("Corvus")
             .send()
             .await
-            .map_err(|e| fail(format!("login failed: {e}")))?;
+            .map_err(|e| {
+                let message = format!("login failed: {e}");
+                match login_hint(&message) {
+                    Some(hint) => format!("{message}\nhint: {hint}"),
+                    None => message,
+                }
+            })?;
         // The SDK does not write the login into the store itself, so it is kept
         // next to it. Without this file every start would need the password.
         let session = client
@@ -752,6 +758,26 @@ pub fn login(args: &[String]) -> Result<(), String> {
         println!("linked {}", response.user_id);
         Ok(())
     })
+}
+
+/// Turns a login error into advice. The server's own words stay in the message;
+/// the hint only says what usually causes it.
+fn login_hint(message: &str) -> Option<&'static str> {
+    let lower = message.to_lowercase();
+    if lower.contains("non-json") || lower.contains("[404]") || lower.contains("[405]") {
+        Some(
+            "this address does not answer like a Matrix homeserver. Use the server address, for \
+             example https://matrix.org, not a website page or a client URL",
+        )
+    } else if lower.contains("m_forbidden") || lower.contains("invalid username") || lower.contains("m_unauthorized") {
+        Some("the server does not know this user id with this password. The user id needs its \
+              full form, @name:server")
+    } else if lower.contains("cannot open the matrix store") {
+        Some("the local store of this account cannot be opened. Unlock Corvus again, or log the \
+              account out and in again")
+    } else {
+        None
+    }
 }
 
 fn ask_password() -> Option<String> {
@@ -798,6 +824,17 @@ pub fn daemon(account: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_404_names_the_likely_cause() {
+        let hint = login_hint("login failed: the server returned an error: [404] <non-json bytes>")
+            .unwrap_or_default();
+        assert!(hint.contains("homeserver"));
+        let hint = login_hint("login failed: the server returned an error: [403 / M_FORBIDDEN] Invalid username/password")
+            .unwrap_or_default();
+        assert!(hint.contains("@name:server"));
+        assert!(login_hint("login failed: something else").is_none());
+    }
 
     #[test]
     fn a_known_extension_gets_its_content_type() {

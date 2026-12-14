@@ -24,6 +24,7 @@ use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
 };
+use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent};
 use matrix_sdk::ruma::{
@@ -401,6 +402,9 @@ impl Session {
             "createRoom" => self.create_group(&params).await,
             "joinRoom" => self.join_group(&params).await,
             "invite" => self.invite(&params).await,
+            "roomInfo" => self.room_info(&params).await,
+            "updateRoom" => self.update_room(&params).await,
+            "leaveRoom" => self.leave_room(&params).await,
             "getAttachment" => self.get_attachment(&params).await,
             "sendReceipt" => self.send_receipt(&params).await,
             "sendTyping" => self.send_typing(&params).await,
@@ -650,6 +654,85 @@ impl Session {
             return Err(fail("nobody to invite"));
         }
         Ok(json!({"invited": invited}))
+    }
+
+    /// The room a settings request is about. A conversation key ("g:!room:server")
+    /// is accepted like a bare room id.
+    fn room_by_id(&self, params: &Map<String, Value>) -> Result<Room, String> {
+        let raw = param(params, &["roomId", "groupId"]).ok_or_else(|| fail("no room id"))?;
+        let id = RoomId::parse(raw.trim().strip_prefix("g:").unwrap_or(raw.trim()))
+            .map_err(|_| fail(format!("not a room id: {raw}")))?;
+        self.client
+            .get_room(&id)
+            .ok_or_else(|| fail(format!("unknown room {raw}")))
+    }
+
+    /// The settings of one room for the group settings dialog: name, topic, the
+    /// people in the room and what this account may change.
+    async fn room_info(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let room = self.room_by_id(params)?;
+        let me = self.client.user_id().ok_or_else(|| fail("not logged in"))?.to_owned();
+        let levels = room.power_levels_or_default().await;
+        let mine = levels.for_user(&me);
+        let mut members = Vec::new();
+        if let Ok(list) = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
+            for member in list {
+                members.push(member_json(&member, &levels));
+            }
+        }
+        let mut invited = Vec::new();
+        if let Ok(list) = room.members_no_sync(matrix_sdk::RoomMemberships::INVITE).await {
+            for member in list {
+                invited.push(member_json(&member, &levels));
+            }
+        }
+        Ok(json!({
+            "id": room.room_id().to_string(),
+            "name": room.name().unwrap_or_default(),
+            "topic": room.topic().unwrap_or_default(),
+            // A name or a topic is a state event every member may write only
+            // when the room allows it; the dialog disables the fields otherwise.
+            "canEdit": mine >= levels.state_default,
+            "canInvite": mine >= levels.invite,
+            "members": members,
+            "invited": invited,
+        }))
+    }
+
+    /// Changes the name and the topic of a room. Only what differs is sent, so
+    /// saving an unchanged dialog does nothing.
+    async fn update_room(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let room = self.room_by_id(params)?;
+        let mut changed = false;
+        if let Some(name) = params.get("name").and_then(Value::as_str).map(str::trim) {
+            if name.is_empty() {
+                return Err(fail("the group needs a name"));
+            }
+            if room.name().as_deref() != Some(name) {
+                room.set_name(name.to_owned())
+                    .await
+                    .map_err(|e| fail(format!("cannot rename the group: {e}")))?;
+                changed = true;
+            }
+        }
+        if let Some(topic) = params.get("topic").and_then(Value::as_str).map(str::trim) {
+            if room.topic().as_deref().unwrap_or("") != topic {
+                room.set_room_topic(topic)
+                    .await
+                    .map_err(|e| fail(format!("cannot change the topic: {e}")))?;
+                changed = true;
+            }
+        }
+        Ok(json!({"changed": changed}))
+    }
+
+    /// Leaves a room. The server keeps the room; this account stops receiving it.
+    async fn leave_room(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let room = self.room_by_id(params)?;
+        room.leave()
+            .await
+            .map_err(|e| fail(format!("cannot leave the group: {e}")))?;
+        Ok(json!({"roomId": room.room_id().to_string()}))
     }
 
     // ---- device verification ------------------------------------------
@@ -1163,6 +1246,23 @@ fn attachment_of(msgtype: &MessageType, room_id: &str, event_id: &str) -> Option
 /// The first name in a request that carries a string, either directly
 /// (`"groupId": "!a:b"`) or as the first item of a list
 /// (`"recipients": ["@a:b"]`).
+/// One person in a room, as the group settings dialog shows them.
+fn member_json(member: &matrix_sdk::BaseRoomMember, levels: &RoomPowerLevels) -> Value {
+    let name = member.name().trim().to_owned();
+    let label = if name.is_empty() {
+        member.user_id().localpart().to_owned()
+    } else {
+        name
+    };
+    json!({
+        "userId": member.user_id().to_string(),
+        "name": label,
+        // The kick threshold is what makes a moderator: who may remove people
+        // may change the group as well.
+        "admin": levels.for_user(member.user_id()) >= levels.kick,
+    })
+}
+
 fn param<'a>(params: &'a Map<String, Value>, names: &[&str]) -> Option<&'a str> {
     for name in names {
         match params.get(*name) {

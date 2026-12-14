@@ -133,15 +133,19 @@ The envelope is the shape `crates/corvus-core/src/domain/envelope.rs` parses, so
 Corvus needs no change for a new message. Implemented methods: `send`,
 `listContacts`, `listGroups`, `getAvatar`, `getAttachment`, `downloadAttachment`,
 `sendReceipt`, `sendTyping`, `getProfile`, `updateProfile`, `createDirectRoom`,
-`createRoom`, `joinRoom`, `invite`, `cancelVerification`, `listDevices`,
-`verifyDevice`, `confirmVerification`, `listIdentities` (always empty: a Matrix
-device is verified, it has no safety number).
+`createRoom`, `joinRoom`, `invite`, `roomInfo`, `updateRoom`, `leaveRoom`,
+`cancelVerification`, `listDevices`, `verifyDevice`, `confirmVerification`,
+`listIdentities` (always empty: a Matrix device is verified, it has no safety
+number).
 
 `createDirectRoom` reuses the direct room with a user and creates it when there
 is none. `createRoom` makes a private, encrypted group with a name, an optional
 topic and the user ids to invite. `joinRoom` takes a room id, an alias or a
 `matrix.to` link. `invite` invites people into a group; a bare user name is
 completed with the own server, so `alice` works as well as `@alice:example.org`.
+`roomInfo` answers what the group settings dialog needs (name, topic, joined
+members, invited people, and whether this account may change them), `updateRoom`
+renames a room or changes its topic, and `leaveRoom` leaves it.
 
 A group message carries the room name in `groupInfo.groupName`, so Corvus can
 title a chat that only a message created. `listGroups` names a room by its

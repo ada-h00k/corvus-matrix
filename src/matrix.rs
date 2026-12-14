@@ -192,6 +192,34 @@ impl Session {
         members.iter().map(|member| member.user_id().to_owned()).find(|user| user != me)
     }
 
+    /// The name of a room for the chat list.
+    ///
+    /// `m.room.name` when it is set and not empty; otherwise the display names
+    /// of the joined members, the way the official clients name a room nobody
+    /// gave a name to. The room id is only the last resort.
+    async fn room_title(&self, room: &Room) -> String {
+        if let Some(name) = room.name().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) {
+            return name;
+        }
+        let me = self.client.user_id();
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(members) = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
+            for member in members.iter().filter(|member| Some(member.user_id()) != me) {
+                let name = member.name().trim().to_owned();
+                let label = if name.is_empty() { member.user_id().localpart().to_owned() } else { name };
+                if !names.contains(&label) {
+                    names.push(label);
+                }
+            }
+        }
+        match names.len() {
+            0 => room.room_id().to_string(),
+            1 => names.remove(0),
+            2 => format!("{} and {}", names[0], names[1]),
+            n => format!("{}, {} and {} others", names[0], names[1], n - 2),
+        }
+    }
+
     async fn is_group(&self, room: &Room) -> bool {
         // The account data (`m.direct`) is what official clients follow: a room it
         // lists is a direct chat.
@@ -200,8 +228,9 @@ impl Session {
         }
         // A room with a name is a group, also when only the creator has joined so
         // far: counting members alone would hide a fresh group until someone
-        // accepts the invitation, and Corvus would never show it.
-        if room.name().is_some() {
+        // accepts the invitation, and Corvus would never show it. An empty name
+        // (a redacted name event) is no name.
+        if room.name().map(|name| !name.trim().is_empty()).unwrap_or(false) {
             return true;
         }
         // A direct chat nobody tagged: two joined people, no name.
@@ -233,6 +262,10 @@ impl Session {
             Some(event.sender.to_string())
         };
 
+        // The chat list shows the room's name: a message can create the chat in
+        // Corvus before the room list arrives, and it must not be called "Group".
+        let group_name = if group { self.room_title(room).await } else { String::new() };
+
         let origin_ms = i64::try_from(u64::from(event.origin_server_ts.0)).unwrap_or(0);
         let room_id = room.room_id().to_string();
         let ts = {
@@ -246,6 +279,7 @@ impl Session {
         let incoming = Incoming {
             room_id,
             group,
+            group_name,
             peer,
             sender: event.sender.to_string(),
             sender_name,
@@ -366,6 +400,7 @@ impl Session {
             "cancelVerification" => self.cancel_verification(&params).await,
             "createRoom" => self.create_group(&params).await,
             "joinRoom" => self.join_group(&params).await,
+            "invite" => self.invite(&params).await,
             "getAttachment" => self.get_attachment(&params).await,
             "sendReceipt" => self.send_receipt(&params).await,
             "sendTyping" => self.send_typing(&params).await,
@@ -476,7 +511,7 @@ impl Session {
                 continue;
             }
             let id = room.room_id().to_string();
-            let name = room.name().unwrap_or_else(|| id.clone());
+            let name = self.room_title(&room).await;
             groups.push(json!({
                 "id": id,
                 "name": name,
@@ -575,6 +610,46 @@ impl Session {
             .await
             .map_err(|e| fail(format!("cannot join the group: {e}")))?;
         Ok(json!({"roomId": room.room_id().to_string()}))
+    }
+
+    /// Invites people into a group: a bare user name is completed with our own
+    /// server, so "alice" works as well as "@alice:example.org".
+    async fn invite(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let room_id = param(params, &["roomId", "groupId"]).ok_or_else(|| fail("no room id"))?;
+        let id = RoomId::parse(room_id.trim().strip_prefix("g:").unwrap_or(room_id.trim()))
+            .map_err(|_| fail(format!("not a room id: {room_id}")))?;
+        let room = self
+            .client
+            .get_room(&id)
+            .ok_or_else(|| fail(format!("unknown room {room_id}")))?;
+        let me = self.client.user_id().ok_or_else(|| fail("not logged in"))?.to_owned();
+        let server = me.server_name().to_owned();
+        let mut invited = Vec::new();
+        let users = params.get("userIds").and_then(Value::as_array).cloned().unwrap_or_default();
+        for raw in users.iter().filter_map(Value::as_str).map(str::trim) {
+            if raw.is_empty() {
+                continue;
+            }
+            let full = if raw.starts_with('@') && raw.contains(':') {
+                raw.to_owned()
+            } else if let Some(name) = raw.strip_prefix('@') {
+                format!("@{name}:{server}")
+            } else {
+                format!("@{raw}:{server}")
+            };
+            let user = UserId::parse(&full).map_err(|_| fail(format!("not a user id: {raw}")))?;
+            if user.as_str() == me.as_str() {
+                continue;
+            }
+            room.invite_user_by_id(&user)
+                .await
+                .map_err(|e| fail(format!("cannot invite {full}: {e}")))?;
+            invited.push(full);
+        }
+        if invited.is_empty() {
+            return Err(fail("nobody to invite"));
+        }
+        Ok(json!({"invited": invited}))
     }
 
     // ---- device verification ------------------------------------------

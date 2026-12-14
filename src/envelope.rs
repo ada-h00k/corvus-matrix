@@ -29,6 +29,9 @@ pub struct Incoming {
     /// A group room. A direct room carries no `groupInfo` at all, which is what
     /// makes Corvus give it the peer's id as the conversation key.
     pub group: bool,
+    /// The room's name, for a group. Corvus titles a chat that only a message
+    /// brought into being with it, so a group never shows up as "Group".
+    pub group_name: String,
     /// The other person, for a direct room. Only needed for our own messages:
     /// Corvus builds the key of an outgoing direct message from it.
     pub peer: Option<String>,
@@ -55,7 +58,7 @@ impl Incoming {
             "expiresInSeconds": 0,
         });
         if self.group {
-            data["groupInfo"] = json!({"groupId": self.room_id});
+            data["groupInfo"] = json!({"groupId": self.room_id, "groupName": self.group_name});
         }
         if !self.attachments.is_empty() {
             data["attachments"] = Value::Array(
@@ -118,6 +121,7 @@ mod tests {
         Incoming {
             room_id: "!room:example.org".into(),
             group: false,
+            group_name: String::new(),
             peer: None,
             sender: "@alice:example.org".into(),
             sender_name: "Alice".into(),
@@ -139,12 +143,14 @@ mod tests {
     }
 
     #[test]
-    fn a_group_message_carries_the_room_id() {
+    fn a_group_message_carries_the_room_id_and_its_name() {
         let mut message = direct();
         message.group = true;
+        message.group_name = "Team".into();
         message.body = "hi all".into();
         let envelope = message.to_envelope().expect("a message");
         assert_eq!(envelope["dataMessage"]["groupInfo"]["groupId"], json!("!room:example.org"));
+        assert_eq!(envelope["dataMessage"]["groupInfo"]["groupName"], json!("Team"));
     }
 
     #[test]

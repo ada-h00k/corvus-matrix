@@ -17,7 +17,7 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
 | --- | --- |
 | Log in with a Matrix account, session survives restarts | yes |
 | Encrypted rooms (Olm/Megolm through the Matrix Rust SDK) | yes |
-| Direct chats and group rooms | yes |
+| Direct chats and group rooms, inviting people into a group | yes |
 | Text messages, replies (as quotes) | yes |
 | Send and receive files, images, audio, video, also in encrypted rooms | yes |
 | Avatars for people and rooms | yes |
@@ -133,14 +133,19 @@ The envelope is the shape `crates/corvus-core/src/domain/envelope.rs` parses, so
 Corvus needs no change for a new message. Implemented methods: `send`,
 `listContacts`, `listGroups`, `getAvatar`, `getAttachment`, `downloadAttachment`,
 `sendReceipt`, `sendTyping`, `getProfile`, `updateProfile`, `createDirectRoom`,
-`createRoom`, `joinRoom`, `listDevices`, `verifyDevice`, `confirmVerification`,
-`listIdentities` (always empty: a Matrix device is verified, it has no safety
-number).
+`createRoom`, `joinRoom`, `invite`, `cancelVerification`, `listDevices`,
+`verifyDevice`, `confirmVerification`, `listIdentities` (always empty: a Matrix
+device is verified, it has no safety number).
 
 `createDirectRoom` reuses the direct room with a user and creates it when there
 is none. `createRoom` makes a private, encrypted group with a name, an optional
 topic and the user ids to invite. `joinRoom` takes a room id, an alias or a
-`matrix.to` link.
+`matrix.to` link. `invite` invites people into a group; a bare user name is
+completed with the own server, so `alice` works as well as `@alice:example.org`.
+
+A group message carries the room name in `groupInfo.groupName`, so Corvus can
+title a chat that only a message created. `listGroups` names a room by its
+`m.room.name`, then by its joined members, and only then by its room id.
 
 `verifyDevice` starts a short-auth-string verification with another device of the
 account. The progress is pushed as a `verification` notification (`requested`,

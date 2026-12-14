@@ -4,6 +4,7 @@
 //! talks to it the same way it talks to `corvus-cli`. This module owns the
 //! Matrix client, the sync loop and the method dispatch.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -29,7 +30,11 @@ use matrix_sdk::ruma::{
     EventId, OwnedEventId, OwnedServerName, OwnedUserId, RoomId, RoomOrAliasId, ServerName, UInt,
     UserId,
 };
+use matrix_sdk::encryption::verification::{
+    SasState, SasVerification, VerificationRequest, VerificationRequestState,
+};
 use matrix_sdk::Client;
+use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -45,6 +50,11 @@ pub struct Session {
     account: String,
     dir: PathBuf,
     identity: Arc<Mutex<Identity>>,
+    /// The running verifications, by flow id, so the dialog can confirm them.
+    verifications: Arc<Mutex<HashMap<String, SasVerification>>>,
+    /// Where Corvus is: the writer channel of this session. A verification
+    /// reports its progress through a notification on it.
+    updates: Arc<Mutex<Option<mpsc::Sender<String>>>>,
 }
 
 impl Clone for Session {
@@ -54,6 +64,8 @@ impl Clone for Session {
             account: self.account.clone(),
             dir: self.dir.clone(),
             identity: Arc::clone(&self.identity),
+            verifications: Arc::clone(&self.verifications),
+            updates: Arc::clone(&self.updates),
         }
     }
 }
@@ -119,6 +131,8 @@ impl Session {
             account: account.to_owned(),
             identity: Arc::new(Mutex::new(Identity::load(&dir))),
             dir,
+            verifications: Arc::new(Mutex::new(HashMap::new())),
+            updates: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -179,15 +193,23 @@ impl Session {
     }
 
     async fn is_group(&self, room: &Room) -> bool {
+        // The account data (`m.direct`) is what official clients follow: a room it
+        // lists is a direct chat.
         if !room.direct_targets().is_empty() {
             return false;
         }
+        // A room with a name is a group, also when only the creator has joined so
+        // far: counting members alone would hide a fresh group until someone
+        // accepts the invitation, and Corvus would never show it.
+        if room.name().is_some() {
+            return true;
+        }
+        // A direct chat nobody tagged: two joined people, no name.
         match room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
-            Ok(members) => members.len() > 2,
-            // Without a member list there is no reason to call it a group: a
-            // wrong "group" would put a direct chat into a room key that nobody
-            // can find again.
-            Err(_) => false,
+            Ok(members) => members.len() != 2,
+            // Without a member list there is no reason to call it a direct chat:
+            // a group key always finds its room again, a direct key does not.
+            Err(_) => true,
         }
     }
 
@@ -338,6 +360,10 @@ impl Session {
             "getProfile" => self.get_profile().await,
             "updateProfile" => self.update_profile(&params).await,
             "createDirectRoom" => self.create_direct_room(&params).await,
+            "listDevices" => self.list_devices().await,
+            "verifyDevice" => self.verify_device(&params).await,
+            "confirmVerification" => self.confirm_verification(&params).await,
+            "cancelVerification" => self.cancel_verification(&params).await,
             "createRoom" => self.create_group(&params).await,
             "joinRoom" => self.join_group(&params).await,
             "getAttachment" => self.get_attachment(&params).await,
@@ -551,6 +577,187 @@ impl Session {
         Ok(json!({"roomId": room.room_id().to_string()}))
     }
 
+    // ---- device verification ------------------------------------------
+    //
+    // Corvus shows the seven emojis and asks whether both devices show the same
+    // ones. The backend drives the flow and reports every step as a
+    // `verification` notification (see `drive_verification`).
+
+    async fn notify_verification(&self, update: Value) {
+        let sender = self.updates.lock().expect("updates lock").clone();
+        if let Some(sender) = sender {
+            let _ = sender.send(protocol::notification("verification", update).to_string()).await;
+        }
+    }
+
+    /// The devices of this account: the ones Corvus may verify this session with.
+    async fn list_devices(&self) -> Result<Value, String> {
+        let me = self.client.user_id().ok_or_else(|| fail("not logged in"))?.to_owned();
+        let own = self.client.device_id().ok_or_else(|| fail("not logged in"))?.to_owned();
+        let devices = self
+            .client
+            .encryption()
+            .get_user_devices(&me)
+            .await
+            .map_err(|e| fail(format!("cannot read the devices: {e}")))?;
+        let mut list = Vec::new();
+        let mut own_verified = false;
+        for device in devices.devices() {
+            if device.device_id() == own {
+                own_verified = device.is_verified();
+                continue;
+            }
+            list.push(json!({
+                "deviceId": device.device_id().to_string(),
+                "displayName": device.display_name().unwrap_or(""),
+                "verified": device.is_verified(),
+            }));
+        }
+        Ok(json!({
+            "ownDeviceId": own.to_string(),
+            "ownVerified": own_verified,
+            "devices": list,
+        }))
+    }
+
+    /// Starts a verification with one device of this account. The answer is the
+    /// flow id; the progress arrives as notifications.
+    async fn verify_device(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let raw = param(params, &["deviceId"]).ok_or_else(|| fail("no device id"))?;
+        let me = self.client.user_id().ok_or_else(|| fail("not logged in"))?.to_owned();
+        let device_id = matrix_sdk::ruma::OwnedDeviceId::from(raw);
+        let device = self
+            .client
+            .encryption()
+            .get_device(&me, &device_id)
+            .await
+            .map_err(|e| fail(format!("cannot read the device: {e}")))?
+            .ok_or_else(|| fail(format!("unknown device {raw}")))?;
+        let request = device
+            .request_verification()
+            .await
+            .map_err(|e| fail(format!("cannot start the verification: {e}")))?;
+        let flow_id = request.flow_id().to_owned();
+        let session = self.clone();
+        let flow = flow_id.clone();
+        tokio::spawn(async move { session.drive_verification(flow, request).await });
+        Ok(json!({"flowId": flow_id}))
+    }
+
+    /// Opens the verification request and follows it until the SAS has run.
+    async fn drive_verification(&self, flow_id: String, request: VerificationRequest) {
+        self.notify_verification(json!({"flowId": flow_id, "state": "requested"}))
+            .await;
+        let mut changes = request.changes();
+        while let Some(state) = changes.next().await {
+            match state {
+                VerificationRequestState::Ready { .. } => match request.start_sas().await {
+                    Ok(Some(sas)) => {
+                        self.watch_sas(flow_id, sas).await;
+                        return;
+                    }
+                    // The other device started the short auth string itself: the
+                    // request stays open, the emojis come from that side.
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.notify_verification(json!({
+                            "flowId": flow_id,
+                            "state": "failed",
+                            "message": format!("cannot start the comparison: {e}"),
+                        }))
+                        .await;
+                        return;
+                    }
+                },
+                VerificationRequestState::Cancelled(info) => {
+                    self.notify_verification(json!({
+                        "flowId": flow_id,
+                        "state": "cancelled",
+                        "message": info.reason(),
+                    }))
+                    .await;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Waits for the emojis and reports them. The confirmation from the dialog
+    /// arrives through `confirm_verification`.
+    async fn watch_sas(&self, flow_id: String, sas: SasVerification) {
+        self.verifications
+            .lock()
+            .expect("verification lock")
+            .insert(flow_id.clone(), sas.clone());
+        let mut changes = sas.changes();
+        while let Some(state) = changes.next().await {
+            match state {
+                SasState::KeysExchanged { emojis, decimals } => {
+                    let list: Vec<Value> = emojis
+                        .iter()
+                        .flat_map(|short| short.emojis.iter())
+                        .map(|emoji| json!({"symbol": emoji.symbol, "description": emoji.description}))
+                        .collect();
+                    let device = sas.other_device();
+                    self.notify_verification(json!({
+                        "flowId": flow_id,
+                        "state": "compare",
+                        "emoji": list,
+                        "decimals": [decimals.0, decimals.1, decimals.2],
+                        "device": device.display_name().unwrap_or_default(),
+                    }))
+                    .await;
+                }
+                SasState::Done { .. } => {
+                    self.verifications.lock().expect("verification lock").remove(&flow_id);
+                    self.notify_verification(json!({"flowId": flow_id, "state": "done"}))
+                        .await;
+                    return;
+                }
+                SasState::Cancelled(info) => {
+                    self.verifications.lock().expect("verification lock").remove(&flow_id);
+                    self.notify_verification(json!({
+                        "flowId": flow_id,
+                        "state": "cancelled",
+                        "message": info.reason(),
+                    }))
+                    .await;
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The answer of the dialog: the emojis match, or they do not.
+    async fn confirm_verification(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let flow_id = param(params, &["flowId"]).ok_or_else(|| fail("no flow id"))?;
+        let matches = params.get("match").and_then(Value::as_bool).unwrap_or(true);
+        let sas = self
+            .verifications
+            .lock()
+            .expect("verification lock")
+            .get(flow_id)
+            .cloned()
+            .ok_or_else(|| fail("this verification is not running any more"))?;
+        let result = if matches { sas.confirm().await } else { sas.mismatch().await };
+        result.map_err(|e| fail(format!("cannot answer the verification: {e}")))?;
+        Ok(json!({}))
+    }
+
+    /// The dialog was closed without an answer: the flow goes, nothing else.
+    async fn cancel_verification(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let flow_id = param(params, &["flowId"]).ok_or_else(|| fail("no flow id"))?;
+        let sas = self.verifications.lock().expect("verification lock").remove(flow_id);
+        if let Some(sas) = sas {
+            sas.cancel()
+                .await
+                .map_err(|e| fail(format!("cannot cancel the verification: {e}")))?;
+        }
+        Ok(json!({}))
+    }
+
     async fn get_avatar(&self, params: &Map<String, Value>) -> Result<Value, String> {
         if let Some(room_id) = self.room_id_of(params) {
             let id = RoomId::parse(&room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
@@ -727,6 +934,7 @@ impl Session {
     /// writer. Runs until stdin is closed.
     pub async fn serve(self) -> Result<(), String> {
         let (out, mut writer_rx) = mpsc::channel::<String>(1024);
+        *self.updates.lock().expect("updates lock") = Some(out.clone());
         let writer = tokio::spawn(async move {
             let mut stdout = tokio::io::stdout();
             while let Some(line) = writer_rx.recv().await {

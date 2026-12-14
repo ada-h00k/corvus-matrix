@@ -24,7 +24,8 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
 | Read receipts and typing notices | yes |
 | Reactions, edits, deletes, polls, pins, stickers | no |
 | View Once, disappearing messages, safety numbers, history import | no — these do not exist in Matrix |
-| Device verification, key backup | no, yet: a new device is not verified |
+| Device verification (seven emojis, started from Corvus) | yes |
+| Key backup | yes, with the recovery key |
 
 A feature Corvus asks for that is not in the list above is answered with an
 error, not with a silent no-op, so the chat shows the failure instead of a
@@ -69,9 +70,10 @@ cannot read without the room keys. Two ways lead to the older messages:
   key*. `corvus-matrix` imports the room keys from the key backup with it and
 then replays the newest 40 messages of every room, so the chats are there on the
   first start. The key is kept in `recovery-key` (mode 0600).
-- **Verification from another device** (not implemented yet): the emoji
-  comparison that Element offers. Until that exists, a device that was never
-  verified reads only what it received itself.
+- **Verification from another device**: the emoji comparison that Element
+  offers. Corvus shows it under Accounts → Matrix → *Verify this device …*: pick
+  the other device, compare the seven emojis there and confirm. A verified device
+  also gets the room keys of the other device, so the history is readable.
 
 Without either, new messages arrive normally, but the history stays empty.
 
@@ -131,13 +133,19 @@ The envelope is the shape `crates/corvus-core/src/domain/envelope.rs` parses, so
 Corvus needs no change for a new message. Implemented methods: `send`,
 `listContacts`, `listGroups`, `getAvatar`, `getAttachment`, `downloadAttachment`,
 `sendReceipt`, `sendTyping`, `getProfile`, `updateProfile`, `createDirectRoom`,
-`createRoom`, `joinRoom`, `listIdentities` (always empty: a Matrix device is
-verified, it has no safety number).
+`createRoom`, `joinRoom`, `listDevices`, `verifyDevice`, `confirmVerification`,
+`listIdentities` (always empty: a Matrix device is verified, it has no safety
+number).
 
 `createDirectRoom` reuses the direct room with a user and creates it when there
 is none. `createRoom` makes a private, encrypted group with a name, an optional
 topic and the user ids to invite. `joinRoom` takes a room id, an alias or a
 `matrix.to` link.
+
+`verifyDevice` starts a short-auth-string verification with another device of the
+account. The progress is pushed as a `verification` notification (`requested`,
+`compare` with the seven emojis, `done`, `cancelled`), and `confirmVerification`
+takes the answer of the dialog.
 
 `describe` is the handshake the plan in the Corvus repository
 (`docs/MULTIMESSENGER.md`) describes. Corvus 1.9 still decides features from the
@@ -152,7 +160,8 @@ which turns the Signal-only controls off.
   (`history.corvus`). Signal and Matrix keys cannot collide (`+…`, `g:…` vs.
   `@…`, `!…`), so nothing is lost, but a switch shows both histories until the
   per-account store from the plan is in place.
-* No device verification, so other clients show this device as unverified.
+* Verification works from Corvus with another device of the same account. An
+  incoming request (the other device starts) is not answered yet.
 * `logout` deletes the local data. It does not revoke the device on the
   homeserver — that is done in the account settings of the homeserver.
 

@@ -42,6 +42,8 @@ pub struct Incoming {
     pub attachments: Vec<Attachment>,
     /// Sent by this account (another device, or a replay of our own send).
     pub own: bool,
+    /// The timestamp of the original message this event edits, if it is an edit.
+    pub edit_of: Option<i64>,
 }
 
 impl Incoming {
@@ -50,6 +52,42 @@ impl Incoming {
     pub fn to_envelope(&self) -> Option<Value> {
         if self.body.trim().is_empty() && self.attachments.is_empty() {
             return None;
+        }
+
+        if let Some(target_ts) = self.edit_of {
+            // An edit names the original message by its timestamp and carries
+            // the new text as a data message, like signal-cli's editMessage.
+            if self.body.trim().is_empty() {
+                return None;
+            }
+            let mut data = json!({
+                "timestamp": self.ts_ms,
+                "message": self.body,
+                "expiresInSeconds": 0,
+            });
+            if self.group {
+                data["groupInfo"] = json!({"groupId": self.room_id, "groupName": self.group_name});
+            }
+            let edit = json!({"targetSentTimestamp": target_ts, "dataMessage": data});
+            if self.own {
+                return Some(json!({
+                    "sourceUuid": self.sender,
+                    "source": self.sender,
+                    "timestamp": self.ts_ms,
+                    "syncMessage": {"sentMessage": {
+                        "timestamp": self.ts_ms,
+                        "destinationNumber": self.peer.clone().unwrap_or_default(),
+                        "editMessage": edit,
+                    }},
+                }));
+            }
+            return Some(json!({
+                "sourceUuid": self.sender,
+                "source": self.sender,
+                "sourceName": self.sender_name,
+                "timestamp": self.ts_ms,
+                "editMessage": edit,
+            }));
         }
 
         let mut data = json!({
@@ -129,6 +167,7 @@ mod tests {
             body: "hello".into(),
             attachments: Vec::new(),
             own: false,
+            edit_of: None,
         }
     }
 
@@ -201,5 +240,31 @@ mod tests {
         message.group = true;
         let sent = &message.to_envelope().expect("a message")["syncMessage"]["sentMessage"];
         assert_eq!(sent["groupInfo"]["groupId"], json!("!room:example.org"));
+    }
+
+    #[test]
+    fn an_incoming_edit_names_the_original_message() {
+        let mut message = direct();
+        message.body = "new text".into();
+        message.edit_of = Some(1_700_000_000_000);
+        let envelope = message.to_envelope().expect("an edit");
+        assert_eq!(envelope["editMessage"]["targetSentTimestamp"], json!(1_700_000_000_000i64));
+        assert_eq!(envelope["editMessage"]["dataMessage"]["message"], json!("new text"));
+        assert_eq!(envelope["editMessage"]["dataMessage"]["timestamp"], json!(1_700_000_000_000i64));
+        assert_eq!(envelope["sourceUuid"], json!("@alice:example.org"));
+        assert!(envelope.get("dataMessage").is_none());
+    }
+
+    #[test]
+    fn our_own_edit_becomes_an_edit_of_a_sent_message() {
+        let mut message = direct();
+        message.body = "new text".into();
+        message.own = true;
+        message.peer = Some("@bob:example.org".into());
+        message.edit_of = Some(1_700_000_000_000);
+        let sent = &message.to_envelope().expect("an edit")["syncMessage"]["sentMessage"];
+        assert_eq!(sent["destinationNumber"], json!("@bob:example.org"));
+        assert_eq!(sent["editMessage"]["targetSentTimestamp"], json!(1_700_000_000_000i64));
+        assert_eq!(sent["editMessage"]["dataMessage"]["message"], json!("new text"));
     }
 }

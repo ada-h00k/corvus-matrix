@@ -26,11 +26,13 @@ use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::events::relation::{InReplyTo, Reply};
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{
-    MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
+    MessageType, OriginalSyncRoomMessageEvent, Relation, ReplacementMetadata,
+    RoomMessageEventContent,
 };
 use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent};
+use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::ruma::events::SyncStateEvent;
 use matrix_sdk::ruma::room::RoomType;
 use matrix_sdk::ruma::{
@@ -70,6 +72,9 @@ pub struct Session {
     /// Serializes finding or opening a direct room, so two calls at once
     /// (typing and send) do not open two rooms.
     dm_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Who is typing in each room, by room id. A Matrix typing event carries
+    /// the full list, so the previous list says who started and who stopped.
+    typing: Arc<Mutex<HashMap<String, Vec<String>>>>,
 }
 
 impl Clone for Session {
@@ -83,6 +88,7 @@ impl Clone for Session {
             updates: Arc::clone(&self.updates),
             dms: Arc::clone(&self.dms),
             dm_lock: Arc::clone(&self.dm_lock),
+            typing: Arc::clone(&self.typing),
         }
     }
 }
@@ -178,6 +184,7 @@ impl Session {
             updates: Arc::new(Mutex::new(None)),
             dms: Arc::new(Mutex::new(HashMap::new())),
             dm_lock: Arc::new(tokio::sync::Mutex::new(())),
+            typing: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -366,14 +373,36 @@ impl Session {
 
         let origin_ms = i64::try_from(u64::from(event.origin_server_ts.0)).unwrap_or(0);
         let room_id = room.room_id().to_string();
+
+        // A Matrix edit is a message event with an `m.replace` relation and the
+        // new content. Corvus expects it as an edit envelope that names the
+        // original message by the timestamp it gave it.
+        let (body, edit_of) = if let Some(Relation::Replacement(replacement)) = &event.content.relates_to {
+            let target_ts = {
+                let mut identity = self.identity.lock().expect("identity lock");
+                identity.remember_edit(event.event_id.as_str(), replacement.event_id.as_str());
+                identity.timestamp_of(&room_id, event.event_id.as_str())
+            };
+            // An edit of a message that never reached this device has nothing
+            // to apply to.
+            let target_ts = target_ts?;
+            (body_of(&replacement.new_content.msgtype), Some(target_ts))
+        } else {
+            (body_of(&event.content.msgtype), None)
+        };
+
         let ts = {
             let mut identity = self.identity.lock().expect("identity lock");
             identity.timestamp_for(&room_id, event.event_id.as_str(), origin_ms)
         };
 
-        let attachments = attachment_of(&event.content.msgtype, &room_id, event.event_id.as_str())
-            .into_iter()
-            .collect();
+        let attachments = if edit_of.is_some() {
+            Vec::new()
+        } else {
+            attachment_of(&event.content.msgtype, &room_id, event.event_id.as_str())
+                .into_iter()
+                .collect()
+        };
         let incoming = Incoming {
             room_id,
             group,
@@ -382,12 +411,73 @@ impl Session {
             sender: event.sender.to_string(),
             sender_name,
             ts_ms: ts,
-            body: body_of(&event.content.msgtype),
+            body,
             attachments,
             own,
+            edit_of,
         };
         let envelope = incoming.to_envelope()?;
         Some(protocol::notification("receive", json!({"envelope": envelope})).to_string())
+    }
+
+    /// Turns one `m.typing` event into Corvus notifications.
+    ///
+    /// Matrix does not send start and stop edges: every event carries the full
+    /// list of people typing now, repeated while they type. Each event refreshes
+    /// the people in it; whoever is missing from the new list has stopped.
+    async fn typing_notifications(&self, room: &Room, event: &SyncTypingEvent) -> Vec<String> {
+        if room.is_space() {
+            return Vec::new();
+        }
+        let me = self.client.user_id().map(|user| user.to_owned());
+        let active: Vec<OwnedUserId> = event
+            .content
+            .user_ids
+            .iter()
+            .filter(|user| Some(*user) != me.as_ref())
+            .cloned()
+            .collect();
+        let room_id = room.room_id().to_string();
+        let stopped: Vec<String> = {
+            let mut typing = self.typing.lock().expect("typing lock");
+            let before = typing.get(&room_id).cloned().unwrap_or_default();
+            let names: Vec<String> = active.iter().map(ToString::to_string).collect();
+            let stopped: Vec<String> = before
+                .into_iter()
+                .filter(|user| !names.contains(user))
+                .collect();
+            if names.is_empty() {
+                typing.remove(&room_id);
+            } else {
+                typing.insert(room_id.clone(), names);
+            }
+            stopped
+        };
+        if active.is_empty() && stopped.is_empty() {
+            return Vec::new();
+        }
+        let group = self.is_group(room).await;
+        let mut lines = Vec::new();
+        for user in &active {
+            let name = match room.get_member_no_sync(user).await {
+                Ok(Some(member)) if !member.name().trim().is_empty() => member.name().trim().to_owned(),
+                _ => user.localpart().to_owned(),
+            };
+            lines.push(typing_notification(&room_id, group, user.as_str(), &name, true));
+        }
+        for user in stopped {
+            let name = match UserId::parse(&user) {
+                Ok(parsed) => match room.get_member_no_sync(&parsed).await {
+                    Ok(Some(member)) if !member.name().trim().is_empty() => {
+                        member.name().trim().to_owned()
+                    }
+                    _ => parsed.localpart().to_owned(),
+                },
+                Err(_) => user.clone(),
+            };
+            lines.push(typing_notification(&room_id, group, &user, &name, false));
+        }
+        lines
     }
 
     /// Imports the room keys from the key backup with the recovery key.
@@ -465,15 +555,28 @@ impl Session {
         }
     }
 
-    /// Registers the handlers that push messages out. Called after the first
-    /// sync, so an old history is not replayed as new messages.
+    /// Registers the handlers that push messages and typing state out. Called
+    /// after the first sync, so an old history is not replayed as new messages.
     fn register_handlers(&self, out: mpsc::Sender<String>) {
         let session = self.clone();
+        let messages = out.clone();
         self.client.add_event_handler(move |event: OriginalSyncRoomMessageEvent, room: Room| {
             let session = session.clone();
-            let out = out.clone();
+            let out = messages.clone();
             async move {
                 if let Some(line) = session.notification_for(&room, &event).await {
+                    let _ = out.send(line).await;
+                }
+            }
+        });
+
+        let session = self.clone();
+        let typing = out;
+        self.client.add_event_handler(move |event: SyncTypingEvent, room: Room| {
+            let session = session.clone();
+            let out = typing.clone();
+            async move {
+                for line in session.typing_notifications(&room, &event).await {
                     let _ = out.send(line).await;
                 }
             }
@@ -528,12 +631,44 @@ impl Session {
         let room_id = room.room_id().to_string();
         let mut last_event: Option<OwnedEventId> = None;
 
+        // An edit replaces the original event (Matrix `m.replace`); Corvus names
+        // the message by its latest revision timestamp.
+        if let Some(edit_ts) = params.get("editTimestamp").and_then(Value::as_i64).filter(|ts| *ts > 0) {
+            if text.trim().is_empty() {
+                return Err(fail("an edit needs text"));
+            }
+            let target = {
+                let identity = self.identity.lock().expect("identity lock");
+                identity.target_event_for(&room_id, edit_ts).map(str::to_owned)
+            };
+            let Some(target) = target else {
+                return Err(fail("the message to edit is not known"));
+            };
+            let target_id = EventId::parse(&target)
+                .map_err(|_| fail(format!("not an event id: {target}")))?;
+            let content = RoomMessageEventContent::text_plain(&text)
+                .make_replacement(ReplacementMetadata::new(target_id, None));
+            let answer = room
+                .send(content)
+                .await
+                .map_err(|e| fail(format!("the edit was not sent: {e}")))?;
+            let event_id = answer.response.event_id;
+            let now = now_ms();
+            let ts = {
+                let mut identity = self.identity.lock().expect("identity lock");
+                let ts = identity.timestamp_for(&room_id, event_id.as_str(), now);
+                identity.remember_edit(event_id.as_str(), &target);
+                ts
+            };
+            return Ok(json!({"timestamp": ts}));
+        }
+
         if !text.trim().is_empty() {
             let mut content = RoomMessageEventContent::text_plain(&text);
             if let Some(reply_ts) = params.get("quoteTimestamp").and_then(Value::as_i64) {
                 let target = {
                     let identity = self.identity.lock().expect("identity lock");
-                    identity.event_for(&room_id, reply_ts).map(str::to_owned)
+                    identity.target_event_for(&room_id, reply_ts).map(str::to_owned)
                 };
                 if let Some(target) = target {
                     if let Ok(event_id) = EventId::parse(&target) {
@@ -1470,6 +1605,22 @@ impl Session {
         Ok(())
     }
 
+}
+
+/// One typing notice for Corvus, in the envelope shape it parses.
+fn typing_notification(room_id: &str, group: bool, user: &str, name: &str, started: bool) -> String {
+    let mut typing = json!({"action": if started { "STARTED" } else { "STOPPED" }});
+    if group {
+        typing["groupId"] = json!(room_id);
+    }
+    let envelope = json!({
+        "sourceUuid": user,
+        "source": user,
+        "sourceName": name,
+        "timestamp": now_ms(),
+        "typingMessage": typing,
+    });
+    protocol::notification("receive", json!({"envelope": envelope})).to_string()
 }
 
 /// The text of a Matrix message, for the envelope's `message` field.

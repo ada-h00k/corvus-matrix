@@ -6,6 +6,11 @@
 //! two, and it is persisted, because a quote that arrives tomorrow must still
 //! find the message that was written today.
 //!
+//! An edit is its own Matrix event that replaces the original. Corvus keeps the
+//! original timestamp for the message and the timestamp of the newest revision
+//! for anything that refers to it from now on, so an edit event is remembered
+//! together with the event it replaces.
+//!
 //! The first choice is the event's own `origin_server_ts`. Two events can share
 //! a millisecond (a slow homeserver, an import), so a taken value is moved up by
 //! one until it is free — the same way the Qt side resolves a temporary
@@ -15,27 +20,52 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Per room: timestamp -> event id.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// What `identity.json` holds: the timestamps of the messages and the edit
+/// relations between events.
+#[derive(Default, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    rooms: BTreeMap<String, BTreeMap<i64, String>>,
+    #[serde(default)]
+    edits: BTreeMap<String, String>,
+}
+
+/// Per room: timestamp -> event id, plus edit event id -> original event id.
 #[derive(Default)]
 pub struct Identity {
     rooms: BTreeMap<String, BTreeMap<i64, String>>,
+    edits: BTreeMap<String, String>,
     path: Option<PathBuf>,
 }
 
 impl Identity {
     pub fn load(dir: &Path) -> Identity {
         let path = dir.join("identity.json");
-        let rooms = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        Identity { rooms, path: Some(path) }
+        let mut identity = Identity { path: Some(path.clone()), ..Identity::default() };
+        let Ok(text) = fs::read_to_string(&path) else { return identity };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else { return identity };
+        // Older files hold the room map alone; the current file names both maps.
+        if value.get("rooms").is_some() || value.get("edits").is_some() {
+            if let Ok(stored) = serde_json::from_value::<Stored>(value) {
+                identity.rooms = stored.rooms;
+                identity.edits = stored.edits;
+            }
+        } else if let Ok(rooms) =
+            serde_json::from_value::<BTreeMap<String, BTreeMap<i64, String>>>(value)
+        {
+            identity.rooms = rooms;
+        }
+        identity
     }
 
-    /// Writes the map back. Called after a new mapping, not on every read.
+    /// Writes the maps back. Called after a new mapping, not on every read.
     pub fn save(&self) {
         let Some(path) = &self.path else { return };
-        let Ok(text) = serde_json::to_string(&self.rooms) else { return };
+        let stored = Stored { rooms: self.rooms.clone(), edits: self.edits.clone() };
+        let Ok(text) = serde_json::to_string(&stored) else { return };
         let tmp = path.with_extension("tmp");
         // A failed write costs one quote or one reaction later, never a message,
         // so it is not worth interrupting the conversation for.
@@ -66,6 +96,34 @@ impl Identity {
         self.rooms.get(room)?.get(&ts).map(String::as_str)
     }
 
+    /// The event Matrix has to be addressed for a Corvus timestamp: the original
+    /// event, even when the timestamp belongs to an edit of it.
+    pub fn target_event_for(&self, room: &str, ts: i64) -> Option<&str> {
+        Some(self.original(self.event_for(room, ts)?))
+    }
+
+    /// The timestamp Corvus gave the message an event belongs to: an event is
+    /// resolved through its edits to the original, whose timestamp Corvus keeps.
+    pub fn timestamp_of(&self, room: &str, event_id: &str) -> Option<i64> {
+        let original = self.original(event_id);
+        self.rooms
+            .get(room)?
+            .iter()
+            .find(|(_, id)| id.as_str() == original)
+            .map(|(ts, _)| *ts)
+    }
+
+    /// Remembers that `edit_event` replaces `target_event` (or one of its own
+    /// edits), so every later reference resolves to the original event.
+    pub fn remember_edit(&mut self, edit_event: &str, target_event: &str) {
+        let original = self.original(target_event).to_owned();
+        if self.edits.get(edit_event).map(String::as_str) == Some(original.as_str()) {
+            return;
+        }
+        self.edits.insert(edit_event.to_owned(), original);
+        self.save();
+    }
+
     /// The room and event behind a timestamp, when the room is not known.
     ///
     /// Corvus sends a read receipt with the message timestamp and the author but
@@ -73,10 +131,21 @@ impl Identity {
     pub fn locate(&self, ts: i64) -> Option<(String, String)> {
         for (room, map) in &self.rooms {
             if let Some(event) = map.get(&ts) {
-                return Some((room.clone(), event.clone()));
+                return Some((room.clone(), self.original(event).to_owned()));
             }
         }
         None
+    }
+
+    /// Follows the edit chain of an event id to the event that was written first.
+    fn original<'a>(&'a self, mut event_id: &'a str) -> &'a str {
+        for _ in 0..64 {
+            match self.edits.get(event_id) {
+                Some(parent) if parent.as_str() != event_id => event_id = parent.as_str(),
+                _ => break,
+            }
+        }
+        event_id
     }
 }
 
@@ -113,5 +182,24 @@ mod tests {
     fn an_unknown_timestamp_has_no_event() {
         let identity = Identity::default();
         assert_eq!(identity.event_for("!r:s", 42), None);
+    }
+
+    #[test]
+    fn an_edit_resolves_to_the_original_event_and_timestamp() {
+        let mut identity = Identity::default();
+        let original_ts = identity.timestamp_for("!r:s", "$orig", 1000);
+        let edit_ts = identity.timestamp_for("!r:s", "$edit", 2000);
+        identity.remember_edit("$edit", "$orig");
+        assert_eq!(identity.timestamp_of("!r:s", "$edit"), Some(original_ts));
+        assert_eq!(identity.target_event_for("!r:s", edit_ts), Some("$orig"));
+        // The edit keeps its own timestamp for anything that shows it.
+        assert_eq!(identity.event_for("!r:s", edit_ts), Some("$edit"));
+
+        // A second edit that replaces the first still names the original event.
+        let second_ts = identity.timestamp_for("!r:s", "$edit2", 3000);
+        identity.remember_edit("$edit2", "$edit");
+        assert_eq!(identity.target_event_for("!r:s", second_ts), Some("$orig"));
+        assert_eq!(identity.timestamp_of("!r:s", "$edit2"), Some(original_ts));
+        assert_eq!(identity.locate(edit_ts), Some(("!r:s".into(), "$orig".into())));
     }
 }

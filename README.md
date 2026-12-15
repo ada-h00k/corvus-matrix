@@ -21,8 +21,9 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
 | Text messages, replies (as quotes) | yes |
 | Send and receive files, images, audio, video, also in encrypted rooms | yes |
 | Avatars for people and rooms | yes |
-| Read receipts and typing notices | yes |
-| Reactions, edits, deletes, polls, pins, stickers | no |
+| Read receipts and typing notices (sent and received) | yes |
+| Editing the text of a message | yes |
+| Reactions, deletes, polls, pins, stickers | no |
 | View Once, disappearing messages, safety numbers, history import | no — these do not exist in Matrix |
 | Device verification (seven emojis, started from Corvus) | yes |
 | Key backup | yes, with the recovery key |
@@ -84,7 +85,7 @@ $XDG_DATA_HOME/corvus-matrix/accounts/<hash>/
   account          the Matrix user id
   homeserver       the homeserver URL
   store/           the SDK state store: rooms, members, crypto keys, message cache
-  identity.json    timestamp ↔ event id, for quotes and read receipts
+  identity.json    timestamp ↔ event id, for quotes, edits and read receipts
   session.json     the login: user id, device id, access token (mode 0600)
   recovery-key     the key backup's recovery key, if one was given (mode 0600)
   store-plain      marker: this store has no passphrase (a login from a terminal)

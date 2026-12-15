@@ -144,7 +144,8 @@ jobs:
           cp artifacts/corvus-matrix-windows-x86_64/corvus-matrix.exe stage/windows/corvus-matrix.exe
           (cd stage/windows && zip -9 "../../dist/corvus-matrix-${version}-windows-x86_64.zip" corvus-matrix.exe)
 
-          (cd dist && find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS)
+          (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum) > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" dist/SHA256SUMS
 
           ls -lh dist
           cat dist/SHA256SUMS

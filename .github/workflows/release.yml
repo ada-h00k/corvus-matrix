@@ -1,0 +1,155 @@
+name: Release assets
+
+# Builds the backend for every supported platform and attaches the archives
+# and their checksums to the GitHub release. On a published release the tag
+# is the release tag; a manual run names the release tag as input.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag that receives the files
+        required: true
+        default: v0.1.0
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            artifact: corvus-matrix-linux-x86_64
+            file: corvus-matrix
+          - name: Windows x86_64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            artifact: corvus-matrix-windows-x86_64
+            file: corvus-matrix.exe
+          - name: macOS arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            artifact: corvus-matrix-macos-arm64
+            file: corvus-matrix
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Set up MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+
+      # Git for Windows ships GNU "link.exe" (usr\bin), which shadows the MSVC
+      # linker in bash steps and breaks Rust/CMake links.
+      - name: Remove GNU link.exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gnu = 'C:\Program Files\Git\usr\bin\link.exe'
+          if (Test-Path $gnu) { Remove-Item $gnu -Force }
+          (Get-Command link.exe -All).Source
+
+      # aws-lc-sys assembles its crypto code with NASM on Windows.
+      - name: Install NASM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            'C:\Program Files\NASM' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          nasm -v
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            strip "target/${{ matrix.target }}/release/${{ matrix.file }}"
+          fi
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          "./target/${{ matrix.target }}/release/${{ matrix.file }}" --version
+
+      - name: Upload build output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/${{ matrix.target }}/release/${{ matrix.file }}
+          if-no-files-found: error
+
+  publish:
+    name: Attach files to the release
+    needs: build
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Download build outputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: corvus-matrix-*
+          path: artifacts
+
+      - name: Package archives
+        shell: bash
+        run: |
+          set -euxo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          test -n "$version"
+          mkdir -p dist stage
+
+          mkdir -p stage/linux
+          cp artifacts/corvus-matrix-linux-x86_64/corvus-matrix stage/linux/corvus-matrix
+          chmod 755 stage/linux/corvus-matrix
+          tar -C stage/linux -czf "dist/corvus-matrix-${version}-linux-x86_64.tar.gz" corvus-matrix
+
+          mkdir -p stage/macos
+          cp artifacts/corvus-matrix-macos-arm64/corvus-matrix stage/macos/corvus-matrix
+          chmod 755 stage/macos/corvus-matrix
+          tar -C stage/macos -czf "dist/corvus-matrix-${version}-macos-arm64.tar.gz" corvus-matrix
+
+          mkdir -p stage/windows
+          cp artifacts/corvus-matrix-windows-x86_64/corvus-matrix.exe stage/windows/corvus-matrix.exe
+          (cd stage/windows && zip -9 "../../dist/corvus-matrix-${version}-windows-x86_64.zip" corvus-matrix.exe)
+
+          (cd dist && find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS)
+
+          ls -lh dist
+          cat dist/SHA256SUMS
+
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          gh release upload "$tag" dist/* --clobber
+          gh release view "$tag" --json url,assets --jq '{url, files: [.assets[].name]}'

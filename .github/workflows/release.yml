@@ -74,7 +74,12 @@ jobs:
         run: |
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
             choco install nasm -y --no-progress
-            'C:\Program Files\NASM' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $nasmDir = 'C:\Program Files\NASM'
+            if (-not (Test-Path (Join-Path $nasmDir 'nasm.exe'))) {
+              throw 'NASM was not installed'
+            }
+            $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:Path = "$nasmDir;$env:Path"
           }
           nasm -v
 

@@ -40,7 +40,7 @@ use matrix_sdk::ruma::{
 use matrix_sdk::encryption::verification::{
     SasState, SasVerification, VerificationRequest, VerificationRequestState,
 };
-use matrix_sdk::Client;
+use matrix_sdk::{Client, SqliteStoreConfig};
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -106,12 +106,38 @@ async fn connect(account: &str, homeserver: &str) -> Result<Client, String> {
              log out and in again from Corvus to encrypt it"
         );
     }
+    // The SDK defaults open up to four SQLite connections per CPU core, each
+    // with a 2 MiB page cache, for each of its four databases. One account with
+    // a handful of calls needs far less: two connections are the documented
+    // minimum (one reads, one writes), and 500 KiB of cache is what the SDK's
+    // own low-memory preset uses.
+    let store = SqliteStoreConfig::new(dir.join("store"))
+        .passphrase(passphrase.as_deref())
+        .pool_max_size(2)
+        .cache_size(500_000)
+        .journal_size_limit(2_000_000);
     Client::builder()
         .homeserver_url(homeserver)
-        .sqlite_store(dir.join("store"), passphrase.as_deref())
+        .sqlite_store_with_config_and_cache_path(store, None::<&std::path::Path>)
+        // Corvus reads the history and the members straight from the server and
+        // never opens a timeline, so the event cache would only keep a second
+        // copy of every received event in memory as well.
+        .with_event_cache(false)
         .build()
         .await
         .map_err(|e| fail(format!("cannot open the Matrix store: {e}")))
+}
+
+/// The Tokio runtime of a command: one sync loop and a few JSON-RPC calls do
+/// not need a worker thread per CPU core. The default runtime starts that many,
+/// and every thread brings its own stack and allocator arena.
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    const WORKERS: usize = 2;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+        .map_err(|e| fail(format!("cannot start the runtime: {e}")))
 }
 
 impl Session {
@@ -1580,7 +1606,7 @@ pub fn login(args: &[String]) -> Result<(), String> {
             .filter(|key| !key.trim().is_empty())
     });
 
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(format!("cannot start the runtime: {e}")))?;
+    let runtime = runtime()?;
     runtime.block_on(async move {
         if accounts::session_json(&account).is_some() {
             println!("{account} is already linked");
@@ -1689,7 +1715,7 @@ pub fn recover(args: &[String]) -> Result<(), String> {
         .ok_or("recover needs --key <recovery key>")?;
     accounts::set_recovery_key(&account, &key)
         .map_err(|e| fail(format!("cannot save the recovery key: {e}")))?;
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(format!("cannot start the runtime: {e}")))?;
+    let runtime = runtime()?;
     runtime.block_on(async move {
         let session = Session::open(&account).await?;
         session.restore_history().await?;
@@ -1714,7 +1740,7 @@ pub fn logout(args: &[String]) -> Result<(), String> {
 
 /// `corvus-matrix -a <account> jsonRpc`
 pub fn daemon(account: &str) -> Result<(), String> {
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| fail(format!("cannot start the runtime: {e}")))?;
+    let runtime = runtime()?;
     runtime.block_on(async move {
         let session = Session::open(account).await?;
         session.serve().await

@@ -105,6 +105,16 @@ is written owner-read-write only (0600), which is the same protection the other
 Matrix command line clients use. A token that leaks can be made useless by
 revoking the device in the homeserver's own account settings.
 
+### Memory
+
+The SDK is set up for a small backend, not for a full client. The store opens
+two SQLite connections (the documented minimum: one reads, one writes) with a
+500 KiB page cache instead of one connection per CPU core with 2 MiB, the event
+cache is off because Corvus reads history and members directly and the cache
+would keep a second copy of every received event, and the Tokio runtime uses
+two worker threads instead of one per core. On Linux with glibc the allocator
+keeps at most two arenas. None of this changes what the backend can do.
+
 ## The protocol
 
 `corvus-matrix` implements the `corvus-cli` protocol as Corvus uses it today:

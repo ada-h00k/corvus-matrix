@@ -27,7 +27,27 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// speaks today.
 const PROTOCOL_VERSION: u32 = 1;
 
+/// Glibc grows one malloc arena per contending thread and keeps freed memory in
+/// them. The process has only a few threads now, so two arenas are plenty and
+/// the memory comes back to the system sooner. Only glibc has this knob.
+#[cfg(target_env = "gnu")]
+fn tune_allocator() {
+    // M_ARENA_MAX from <malloc.h>.
+    const M_ARENA_MAX: i32 = -8;
+    unsafe extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    // Only caps how many arenas malloc may create, before much was allocated.
+    unsafe {
+        mallopt(M_ARENA_MAX, 2);
+    }
+}
+
+#[cfg(not(target_env = "gnu"))]
+fn tune_allocator() {}
+
 fn main() {
+    tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(message) = run(&args) {
         // stderr is a log line for Corvus, not a dialog: the caller shows the

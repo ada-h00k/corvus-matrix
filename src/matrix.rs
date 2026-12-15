@@ -62,6 +62,14 @@ pub struct Session {
     /// Where Corvus is: the writer channel of this session. A verification
     /// reports its progress through a notification on it.
     updates: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    /// Direct rooms this session knows, by the other user's id. `create_dm`
+    /// writes `m.direct` on the server, and the local copy only follows with
+    /// the next sync; without this cache a typing notice and the message right
+    /// after it would each open their own room.
+    dms: Arc<Mutex<HashMap<String, String>>>,
+    /// Serializes finding or opening a direct room, so two calls at once
+    /// (typing and send) do not open two rooms.
+    dm_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Clone for Session {
@@ -73,6 +81,8 @@ impl Clone for Session {
             identity: Arc::clone(&self.identity),
             verifications: Arc::clone(&self.verifications),
             updates: Arc::clone(&self.updates),
+            dms: Arc::clone(&self.dms),
+            dm_lock: Arc::clone(&self.dm_lock),
         }
     }
 }
@@ -166,6 +176,8 @@ impl Session {
             dir,
             verifications: Arc::new(Mutex::new(HashMap::new())),
             updates: Arc::new(Mutex::new(None)),
+            dms: Arc::new(Mutex::new(HashMap::new())),
+            dm_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -189,29 +201,65 @@ impl Session {
         }
         let recipient = param(params, &["recipient", "recipients"]).ok_or_else(|| fail("no recipient"))?;
         let user = UserId::parse(recipient).map_err(|_| fail(format!("not a user id: {recipient}")))?;
-        if let Some(room) = self.direct_room_with(&user).await {
+        self.direct_room_or_create(&user).await
+    }
+
+    fn remember_dm(&self, user: &str, room_id: &str) {
+        if let Ok(mut dms) = self.dms.lock() {
+            dms.insert(user.to_owned(), room_id.to_owned());
+        }
+    }
+
+    fn cached_dm(&self, user: &str) -> Option<Room> {
+        let room_id = self.dms.lock().ok()?.get(user).cloned()?;
+        let id = RoomId::parse(&room_id).ok()?;
+        self.client.get_room(&id)
+    }
+
+    fn cached_dm_peer(&self, room_id: &str) -> Option<String> {
+        let dms = self.dms.lock().ok()?;
+        dms.iter()
+            .find(|(_, id)| id.as_str() == room_id)
+            .map(|(user, _)| user.clone())
+    }
+
+    /// The existing direct room with `user`, or a new one. Only one call runs
+    /// at a time, so a typing notice and the first message share one room.
+    async fn direct_room_or_create(&self, user: &UserId) -> Result<Room, String> {
+        let _guard = self.dm_lock.lock().await;
+        if let Some(room) = self.direct_room_with(user).await {
             return Ok(room);
         }
-        self.client
-            .create_dm(&user)
+        let room = self
+            .client
+            .create_dm(user)
             .await
-            .map_err(|e| fail(format!("cannot start a chat with {recipient}: {e}")))
+            .map_err(|e| fail(format!("cannot start a chat with {user}: {e}")))?;
+        self.remember_dm(user.as_str(), room.room_id().as_str());
+        Ok(room)
     }
 
     async fn direct_room_with(&self, user: &UserId) -> Option<Room> {
+        if let Some(room) = self.cached_dm(user.as_str()) {
+            return Some(room);
+        }
         for room in self.client.joined_rooms() {
             if room.state() != matrix_sdk::RoomState::Joined {
                 continue;
             }
-            if !room.direct_targets().is_empty() {
-                if room.direct_targets().iter().any(|target| target.as_str() == user.as_str()) {
-                    return Some(room);
+            let hit = if !room.direct_targets().is_empty() {
+                room.direct_targets().iter().any(|target| target.as_str() == user.as_str())
+            } else {
+                // A room nobody tagged as direct: two people in it is a direct chat.
+                match room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
+                    Ok(members) => {
+                        members.len() == 2 && members.iter().any(|member| member.user_id() == user)
+                    }
+                    Err(_) => false,
                 }
-                continue;
-            }
-            // A room nobody tagged as direct: two people in it is a direct chat.
-            let members = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await.ok()?;
-            if members.len() == 2 && members.iter().any(|member| member.user_id() == user) {
+            };
+            if hit {
+                self.remember_dm(user.as_str(), room.room_id().as_str());
                 return Some(room);
             }
         }
@@ -259,6 +307,11 @@ impl Session {
         if room.is_space() {
             return false;
         }
+        // A direct room this session opened: its `m.direct` entry may still be
+        // on the way, but it is a direct chat from the start.
+        if self.cached_dm_peer(room.room_id().as_str()).is_some() {
+            return false;
+        }
         // The account data (`m.direct`) is what official clients follow: a room it
         // lists is a direct chat.
         if !room.direct_targets().is_empty() {
@@ -299,7 +352,10 @@ impl Session {
         let peer = if group {
             None
         } else if own {
-            self.peer_of(room).await.map(|user| user.to_string())
+            match self.cached_dm_peer(room.room_id().as_str()) {
+                Some(user) => Some(user),
+                None => self.peer_of(room).await.map(|user| user.to_string()),
+            }
         } else {
             Some(event.sender.to_string())
         };
@@ -585,14 +641,7 @@ impl Session {
         if self.client.user_id() == Some(user.as_ref()) {
             return Err(fail("this is your own account"));
         }
-        let room = match self.direct_room_with(&user).await {
-            Some(room) => room,
-            None => self
-                .client
-                .create_dm(&user)
-                .await
-                .map_err(|e| fail(format!("cannot start a chat with {raw}: {e}")))?,
-        };
+        let room = self.direct_room_or_create(&user).await?;
         Ok(json!({"roomId": room.room_id().to_string()}))
     }
 

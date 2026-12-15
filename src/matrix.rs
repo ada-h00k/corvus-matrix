@@ -16,9 +16,13 @@ use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::{MessagesOptions, Room};
+use matrix_sdk::deserialized_responses::SyncOrStrippedState;
+use matrix_sdk::ruma::api::client::directory::get_public_rooms_filtered::v3::Request as PublicRoomsRequest;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoomRequest, RoomPreset};
+use matrix_sdk::ruma::directory::{Filter as DirectoryFilter, PublicRoomsChunk};
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
+use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::events::relation::{InReplyTo, Reply};
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{
@@ -27,9 +31,11 @@ use matrix_sdk::ruma::events::room::message::{
 use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent};
+use matrix_sdk::ruma::events::SyncStateEvent;
+use matrix_sdk::ruma::room::RoomType;
 use matrix_sdk::ruma::{
-    EventId, OwnedEventId, OwnedServerName, OwnedUserId, RoomId, RoomOrAliasId, ServerName, UInt,
-    UserId,
+    EventId, OwnedEventId, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId, RoomId, RoomOrAliasId,
+    ServerName, UInt, UserId,
 };
 use matrix_sdk::encryption::verification::{
     SasState, SasVerification, VerificationRequest, VerificationRequestState,
@@ -222,6 +228,11 @@ impl Session {
     }
 
     async fn is_group(&self, room: &Room) -> bool {
+        // A space holds rooms; nobody chats in it, and list_groups() leaves it
+        // out. Spaces have their own list (list_spaces).
+        if room.is_space() {
+            return false;
+        }
         // The account data (`m.direct`) is what official clients follow: a room it
         // lists is a direct chat.
         if !room.direct_targets().is_empty() {
@@ -247,6 +258,10 @@ impl Session {
 
     /// Turns one room message into a Corvus notification line.
     async fn notification_for(&self, room: &Room, event: &OriginalSyncRoomMessageEvent) -> Option<String> {
+        // A space is not a chat: a line there would open an empty chat.
+        if room.is_space() {
+            return None;
+        }
         let me = self.client.user_id();
         let own = me == Some(&event.sender);
         let group = self.is_group(room).await;
@@ -401,6 +416,9 @@ impl Session {
             "cancelVerification" => self.cancel_verification(&params).await,
             "createRoom" => self.create_group(&params).await,
             "joinRoom" => self.join_group(&params).await,
+            "listPublicRooms" => self.public_rooms(&params).await,
+            "listSpaces" => self.list_spaces().await,
+            "spaceChildren" => self.space_children(&params).await,
             "invite" => self.invite(&params).await,
             "roomInfo" => self.room_info(&params).await,
             "updateRoom" => self.update_room(&params).await,
@@ -594,6 +612,190 @@ impl Session {
         Ok(json!({"roomId": room.room_id().to_string()}))
     }
 
+    /// Searches the public room directory of the homeserver. Both rooms and
+    /// spaces are listed; an empty query lists what the server offers.
+    async fn public_rooms(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let mut request = PublicRoomsRequest::new();
+        let mut filter = DirectoryFilter::new();
+        if let Some(query) = params
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+        {
+            filter.generic_search_term = Some(query.to_owned());
+        }
+        request.filter = filter;
+        request.since = params
+            .get("since")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|since| !since.is_empty())
+            .map(str::to_owned);
+        if let Some(raw) = params
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|server| !server.is_empty())
+        {
+            request.server = Some(
+                ServerName::parse(raw).map_err(|_| fail(format!("not a server name: {raw}")))?,
+            );
+        }
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 100) as u32;
+        request.limit = Some(UInt::from(limit));
+        let response = self
+            .client
+            .public_rooms_filtered(request)
+            .await
+            .map_err(|e| fail(format!("cannot read the public rooms: {e}")))?;
+        let rooms: Vec<Value> = response.chunk.iter().map(|room| self.directory_room(room)).collect();
+        Ok(json!({
+            "rooms": rooms,
+            "nextBatch": response.next_batch,
+            "total": response.total_room_count_estimate.map(u64::from),
+        }))
+    }
+
+    /// One entry of the public directory, with what this account already has:
+    /// a joined room is not joined a second time.
+    fn directory_room(&self, room: &PublicRoomsChunk) -> Value {
+        let (joined, invited) = match self.client.get_room(&room.room_id).map(|room| room.state()) {
+            Some(matrix_sdk::RoomState::Joined) => (true, false),
+            Some(matrix_sdk::RoomState::Invited) => (false, true),
+            _ => (false, false),
+        };
+        json!({
+            "roomId": room.room_id.to_string(),
+            "name": room.name.clone().unwrap_or_default(),
+            "topic": room.topic.clone().unwrap_or_default(),
+            "alias": room.canonical_alias.as_ref().map(ToString::to_string).unwrap_or_default(),
+            "members": u64::from(room.num_joined_members),
+            "isSpace": room.room_type == Some(RoomType::Space),
+            "joined": joined,
+            "invited": invited,
+        })
+    }
+
+    /// The spaces this account is in. A space is a room of type `m.space` that
+    /// groups other rooms; it is not a chat, so the chat list does not show it.
+    async fn list_spaces(&self) -> Result<Value, String> {
+        let mut spaces = Vec::new();
+        for room in self.client.joined_rooms() {
+            if room.state() != matrix_sdk::RoomState::Joined || !room.is_space() {
+                continue;
+            }
+            spaces.push(json!({
+                "roomId": room.room_id().to_string(),
+                "name": self.room_title(&room).await,
+                "topic": room.topic().unwrap_or_default(),
+            }));
+        }
+        Ok(Value::Array(spaces))
+    }
+
+    /// The rooms and sub-spaces a space lists (`m.space.child`), in the order
+    /// the space gives them. A room this account is not in is named through the
+    /// homeserver's room summary, so it can be recognised before joining.
+    async fn space_children(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let space = self.room_for_settings(params).await?;
+        if !space.is_space() {
+            return Err(fail(format!("{} is not a space", space.room_id())));
+        }
+        let events = space
+            .get_state_events_static::<SpaceChildEventContent>()
+            .await
+            .map_err(|e| fail(format!("cannot read the rooms of the space: {e}")))?;
+        // A redacted or invalid m.space.child is no child any more: that is how
+        // a space removes a room from itself.
+        let mut listed: Vec<(String, matrix_sdk::ruma::OwnedRoomId, Vec<OwnedServerName>)> = Vec::new();
+        for raw in events {
+            let Ok(event) = raw.deserialize() else { continue };
+            let (order, id, via) = match event {
+                SyncOrStrippedState::Sync(SyncStateEvent::Original(e)) => {
+                    (e.content.order.map(|o| o.as_str().to_owned()).unwrap_or_default(), e.state_key, e.content.via)
+                }
+                SyncOrStrippedState::Sync(SyncStateEvent::Redacted(_)) => continue,
+                SyncOrStrippedState::Stripped(e) => (
+                    e.content.order.map(|o| o.as_str().to_owned()).unwrap_or_default(),
+                    e.state_key,
+                    e.content.via.unwrap_or_default(),
+                ),
+            };
+            listed.push((order, id, via));
+        }
+        // Rooms with an `order` come first, in that order; the rest keep the
+        // order the state store gave them.
+        listed.sort_by(|a, b| match (a.0.is_empty(), b.0.is_empty()) {
+            (false, false) => a.0.cmp(&b.0),
+            (true, true) => std::cmp::Ordering::Equal,
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+        });
+        let mut children = Vec::new();
+        for (_order, id, via) in listed {
+            if let Some(child) = self.client.get_room(&id) {
+                let state = child.state();
+                let joined = state == matrix_sdk::RoomState::Joined;
+                let name = if joined {
+                    self.room_title(&child).await
+                } else {
+                    child.name().unwrap_or_default()
+                };
+                let members = child
+                    .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
+                    .await
+                    .map(|list| list.len())
+                    .unwrap_or(0);
+                children.push(json!({
+                    "roomId": id.to_string(),
+                    "name": name,
+                    "topic": child.topic().unwrap_or_default(),
+                    "alias": child.canonical_alias().map(|a| a.to_string()).unwrap_or_default(),
+                    "members": members,
+                    "isSpace": child.is_space(),
+                    "joined": joined,
+                    "invited": state == matrix_sdk::RoomState::Invited,
+                }));
+                continue;
+            }
+            let target = OwnedRoomOrAliasId::from(id.clone());
+            match self.client.get_room_preview(&target, via).await {
+                Ok(preview) => children.push(json!({
+                    "roomId": id.to_string(),
+                    "name": preview.name.unwrap_or_default(),
+                    "topic": preview.topic.unwrap_or_default(),
+                    "alias": preview.canonical_alias.map(|a| a.to_string()).unwrap_or_default(),
+                    "members": preview.num_joined_members,
+                    "isSpace": preview.room_type == Some(RoomType::Space),
+                    "joined": preview.state == Some(matrix_sdk::RoomState::Joined),
+                    "invited": preview.state == Some(matrix_sdk::RoomState::Invited),
+                })),
+                // No summary (private room, server without the endpoint): the
+                // room id is still enough to join it.
+                Err(_) => children.push(json!({
+                    "roomId": id.to_string(),
+                    "name": "",
+                    "topic": "",
+                    "alias": "",
+                    "members": 0,
+                    "isSpace": false,
+                    "joined": false,
+                    "invited": false,
+                })),
+            }
+        }
+        Ok(json!({
+            "roomId": space.room_id().to_string(),
+            "name": self.room_title(&space).await,
+            "children": children,
+        }))
+    }
+
     /// Joins a room the account was invited to, from an id, an alias or a link.
     async fn join_group(&self, params: &Map<String, Value>) -> Result<Value, String> {
         let raw = param(params, &["roomId", "identifier", "link"])
@@ -613,7 +815,7 @@ impl Session {
             .join_room_by_id_or_alias(&id, &servers)
             .await
             .map_err(|e| fail(format!("cannot join the group: {e}")))?;
-        Ok(json!({"roomId": room.room_id().to_string()}))
+        Ok(json!({"roomId": room.room_id().to_string(), "isSpace": room.is_space()}))
     }
 
     /// Invites people into a group: a bare user name is completed with our own

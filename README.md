@@ -133,10 +133,10 @@ The envelope is the shape `crates/corvus-core/src/domain/envelope.rs` parses, so
 Corvus needs no change for a new message. Implemented methods: `send`,
 `listContacts`, `listGroups`, `getAvatar`, `getAttachment`, `downloadAttachment`,
 `sendReceipt`, `sendTyping`, `getProfile`, `updateProfile`, `createDirectRoom`,
-`createRoom`, `joinRoom`, `invite`, `roomInfo`, `updateRoom`, `leaveRoom`,
-`cancelVerification`, `listDevices`, `verifyDevice`, `confirmVerification`,
-`listIdentities` (always empty: a Matrix device is verified, it has no safety
-number).
+`createRoom`, `joinRoom`, `listPublicRooms`, `listSpaces`, `spaceChildren`,
+`invite`, `roomInfo`, `updateRoom`, `leaveRoom`, `cancelVerification`,
+`listDevices`, `verifyDevice`, `confirmVerification`, `listIdentities` (always
+empty: a Matrix device is verified, it has no safety number).
 
 `createDirectRoom` reuses the direct room with a user and creates it when there
 is none. `createRoom` makes a private, encrypted group with a name, an optional
@@ -148,6 +148,16 @@ members, invited people, and whether this account may change them), `updateRoom`
 renames a room or changes its topic, and `leaveRoom` leaves it. All three take a
 `roomId`; a `userId` instead finds the direct room with that person, so a normal
 chat has the same settings and no room is created for them.
+
+A space (`m.space`) holds rooms instead of messages, so it is no chat and
+`listGroups` and the message stream leave it out. `listPublicRooms` searches the
+public directory of the homeserver; `query` is the search text and `since` the
+page token from the previous answer. `listSpaces` names the spaces the account
+is in, and `spaceChildren` lists the rooms a space points at (`m.space.child`,
+in the order the space gives). A room the account is not in is named through the
+homeserver's room summary when the server allows it; otherwise it shows its room
+id, which is enough to join it. `joinRoom` answers `isSpace`, so the client knows
+whether it joined a chat or a space.
 
 A group message carries the room name in `groupInfo.groupName`, so Corvus can
 title a chat that only a message created. `listGroups` names a room by its

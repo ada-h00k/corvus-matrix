@@ -29,6 +29,9 @@ use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, Relation, ReplacementMetadata,
     RoomMessageEventContent,
 };
+use matrix_sdk::ruma::events::room::member::{
+    MembershipState, OriginalSyncRoomMemberEvent, StrippedRoomMemberEvent,
+};
 use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
 use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent};
@@ -571,13 +574,45 @@ impl Session {
         });
 
         let session = self.clone();
-        let typing = out;
+        let typing = out.clone();
         self.client.add_event_handler(move |event: SyncTypingEvent, room: Room| {
             let session = session.clone();
             let out = typing.clone();
             async move {
                 for line in session.typing_notifications(&room, &event).await {
                     let _ = out.send(line).await;
+                }
+            }
+        });
+
+        // A new invitation arrives as stripped state of an invited room. Corvus
+        // shows it as a chat with Accept and Decline, so the room list has to be
+        // read again.
+        let invited = out.clone();
+        self.client.add_event_handler(move |event: StrippedRoomMemberEvent| {
+            let out = invited.clone();
+            async move {
+                if matches!(event.content.membership, MembershipState::Invite) {
+                    let notice = protocol::notification("roomsChanged", json!({}));
+                    let _ = out.send(notice.to_string()).await;
+                }
+            }
+        });
+
+        // An invitation accepted or declined on another device changes our own
+        // membership in the room; the room list follows it.
+        let me = self.client.user_id().map(|user| user.to_owned());
+        let membership = out;
+        self.client.add_event_handler(move |event: OriginalSyncRoomMemberEvent| {
+            let out = membership.clone();
+            let me = me.clone();
+            async move {
+                if me.as_ref() != Some(&event.state_key) {
+                    return;
+                }
+                if matches!(event.content.membership, MembershipState::Join | MembershipState::Leave) {
+                    let notice = protocol::notification("roomsChanged", json!({}));
+                    let _ = out.send(notice.to_string()).await;
                 }
             }
         });
@@ -755,6 +790,40 @@ impl Session {
                 "id": id,
                 "name": name,
                 "isMember": true,
+                "isBlocked": false,
+                "isArchived": false,
+                "isAdmin": false,
+                "messageExpirationTime": 0,
+                "members": [],
+            }));
+        }
+        // Open invitations are listed as well, marked `invited`. Corvus shows
+        // them as a chat with Accept and Decline; joining or leaving the room
+        // is what answers the invitation.
+        for room in self.client.invited_rooms() {
+            if room.is_space() {
+                continue;
+            }
+            let id = room.room_id().to_string();
+            let mut name = room
+                .name()
+                .map(|name| name.trim().to_owned())
+                .unwrap_or_default();
+            if name.is_empty() {
+                if let Ok(invite) = room.invite_details().await {
+                    if let Some(inviter) = invite.inviter {
+                        let inviter_name = inviter.name().trim().to_owned();
+                        if !inviter_name.is_empty() {
+                            name = inviter_name;
+                        }
+                    }
+                }
+            }
+            groups.push(json!({
+                "id": id,
+                "name": name,
+                "isMember": false,
+                "invited": true,
                 "isBlocked": false,
                 "isArchived": false,
                 "isAdmin": false,

@@ -56,6 +56,10 @@ use crate::envelope::{Attachment, Incoming};
 use crate::identity::Identity;
 use crate::protocol::{self, Request};
 
+/// Largest attachment this backend lets through. Corvus shows files inline
+/// and keeps them in memory, so one huge file must not exhaust the process.
+const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+
 /// The account (a Matrix user id) this process serves.
 pub struct Session {
     client: Client,
@@ -114,8 +118,10 @@ fn store_passphrase() -> Option<String> {
 /// Nothing in this function talks to the network except the well-known lookup
 /// `build` may do.
 async fn connect(account: &str, homeserver: &str) -> Result<Client, String> {
+    require_https_homeserver(homeserver)?;
     let dir = accounts::account_dir(account);
-    std::fs::create_dir_all(&dir).map_err(|e| fail(format!("cannot create {}: {e}", dir.display())))?;
+    accounts::create_account_dir(account)
+        .map_err(|e| fail(format!("cannot create {}: {e}", dir.display())))?;
     // The passphrase of a store cannot change after it was created, so an account
     // that was logged in from a terminal (no Corvus secret) keeps its plain store.
     let passphrase = if accounts::store_is_plain(account) { None } else { store_passphrase() };
@@ -145,6 +151,22 @@ async fn connect(account: &str, homeserver: &str) -> Result<Client, String> {
         .build()
         .await
         .map_err(|e| fail(format!("cannot open the Matrix store: {e}")))
+}
+
+/// A homeserver address must use HTTPS: the login sends the password and every
+/// request carries the access token, so plain HTTP would expose both.
+fn require_https_homeserver(homeserver: &str) -> Result<(), String> {
+    let trimmed = homeserver.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err(fail(format!(
+            "the homeserver address must start with https:// (got {homeserver:?})"
+        )));
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err(fail(format!("not a valid homeserver address: {homeserver:?}")));
+    }
+    Ok(())
 }
 
 /// The Tokio runtime of a command: one sync loop and a few JSON-RPC calls do
@@ -1509,14 +1531,23 @@ impl Session {
             }
             None => MediaSource::Plain(matrix_sdk::ruma::OwnedMxcUri::from(id)),
         };
-        self.client
+        let bytes = self
+            .client
             .media()
             .get_media_content(
                 &MediaRequestParameters { source, format: MediaFormat::File },
                 false,
             )
             .await
-            .map_err(|e| fail(format!("cannot download {id}: {e}")))
+            .map_err(|e| fail(format!("cannot download {id}: {e}")))?;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(fail(format!(
+                "the attachment is too large ({:.1} MiB, limit {} MiB)",
+                bytes.len() as f64 / (1024.0 * 1024.0),
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
+        Ok(bytes)
     }
 
     /// The file source of one message, read from the room again. This works for
@@ -1865,6 +1896,8 @@ pub fn login(args: &[String]) -> Result<(), String> {
     let homeserver = flag(args, "--homeserver")
         .or_else(|| std::env::var("CORVUS_MATRIX_HOMESERVER").ok())
         .ok_or("usage: corvus-matrix login --homeserver https://matrix.example.org --user @you:example.org")?;
+    let homeserver = homeserver.trim().to_owned();
+    require_https_homeserver(&homeserver)?;
     let account = flag(args, "--user").ok_or("login needs --user")?;
     let password = flag(args, "--password")
         .or_else(|| std::env::var("CORVUS_MATRIX_PASSWORD").ok())
@@ -1952,11 +1985,76 @@ fn login_hint(message: &str) -> Option<&'static str> {
     }
 }
 
+/// Turns the terminal echo off while a password is typed, and restores the
+/// previous terminal settings when it goes out of scope. Only Unix terminals
+/// have `stty`; elsewhere the input stays visible.
+#[cfg(unix)]
+struct EchoGuard {
+    saved: Option<String>,
+}
+
+#[cfg(unix)]
+impl EchoGuard {
+    fn hide() -> Self {
+        use std::io::IsTerminal;
+        use std::process::{Command, Stdio};
+        if !std::io::stdin().is_terminal() {
+            return EchoGuard { saved: None };
+        }
+        let saved = Command::new("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|state| !state.is_empty());
+        let guard = EchoGuard { saved };
+        if guard.saved.is_some() {
+            let _ = Command::new("stty")
+                .arg("-echo")
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::null())
+                .status();
+        }
+        guard
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        use std::process::{Command, Stdio};
+        if let Some(saved) = &self.saved {
+            let _ = Command::new("stty")
+                .arg(saved)
+                .stdin(Stdio::inherit())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct EchoGuard;
+
+#[cfg(not(unix))]
+impl EchoGuard {
+    fn hide() -> Self {
+        EchoGuard
+    }
+}
+
 fn ask_password() -> Option<String> {
     eprint!("Matrix password for this account: ");
     let _ = std::io::stderr().flush();
+    let guard = EchoGuard::hide();
     let mut line = String::new();
-    std::io::stdin().read_line(&mut line).ok()?;
+    let read = std::io::stdin().read_line(&mut line);
+    drop(guard);
+    eprintln!();
+    read.ok()?;
     let password = line.trim_end_matches(['\r', '\n']).to_owned();
     if password.is_empty() {
         None
@@ -1993,6 +2091,29 @@ pub fn recover(args: &[String]) -> Result<(), String> {
     })
 }
 
+/// Revokes the saved access token on the homeserver. Returns an error when the
+/// server cannot be reached; the caller still removes the local data.
+fn revoke_session(account: &str) -> Result<(), String> {
+    let homeserver = accounts::homeserver_of(account)
+        .ok_or_else(|| fail("the homeserver is not recorded"))?;
+    let stored = accounts::session_json(account).ok_or_else(|| fail("no saved login"))?;
+    let session: MatrixSession = serde_json::from_str(&stored)
+        .map_err(|e| fail(format!("cannot read the saved login: {e}")))?;
+    let runtime = runtime()?;
+    runtime.block_on(async move {
+        let client = connect(account, &homeserver).await?;
+        client
+            .restore_session(session)
+            .await
+            .map_err(|e| fail(format!("cannot restore the session: {e}")))?;
+        tokio::time::timeout(Duration::from_secs(10), client.matrix_auth().logout())
+            .await
+            .map_err(|_| fail("the homeserver did not answer in time"))?
+            .map_err(|e| fail(format!("the homeserver refused the logout: {e}")))?;
+        Ok(())
+    })
+}
+
 /// `corvus-matrix logout -a <account>`
 pub fn logout(args: &[String]) -> Result<(), String> {
     let account = flag(args, "-a")
@@ -2001,6 +2122,11 @@ pub fn logout(args: &[String]) -> Result<(), String> {
     let dir = accounts::account_dir(&account);
     if !dir.exists() {
         return Err(fail(format!("{account} is not linked")));
+    }
+    // Revoke the token first, so a copy of the saved session that was left
+    // behind cannot be used any more. Local data is removed either way.
+    if let Err(message) = revoke_session(&account) {
+        eprintln!("corvus-matrix: the session was not revoked on the server: {message}");
     }
     std::fs::remove_dir_all(&dir).map_err(|e| fail(format!("cannot remove {}: {e}", dir.display())))?;
     println!("unlinked {account}");
@@ -2035,6 +2161,16 @@ mod tests {
         // A user link is not a room: the join needs a room id or an alias.
         assert_eq!(room_target("https://matrix.to/#/@ada:example.org"), None);
         assert_eq!(room_target(""), None);
+    }
+
+    #[test]
+    fn only_https_homeservers_are_accepted() {
+        assert!(require_https_homeserver("https://matrix.example.org").is_ok());
+        assert!(require_https_homeserver("https://matrix.example.org:8448/").is_ok());
+        assert!(require_https_homeserver("http://matrix.example.org").is_err());
+        assert!(require_https_homeserver("matrix.example.org").is_err());
+        assert!(require_https_homeserver("https://").is_err());
+        assert!(require_https_homeserver("https://exa mple.org").is_err());
     }
 
     #[test]

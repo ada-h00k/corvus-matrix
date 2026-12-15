@@ -41,8 +41,54 @@ pub fn account_dir(account: &str) -> PathBuf {
     root().join("accounts").join(directory_name(account))
 }
 
+/// Creates the account directory with owner-only permissions. The directory
+/// holds the account id and its login, so other local users must not read it.
+#[cfg(unix)]
+pub fn create_account_dir(account: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = account_dir(account);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    // An account directory made by an older version may still be readable by
+    // others; tighten it here as well.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+pub fn create_account_dir(account: &str) -> std::io::Result<()> {
+    fs::create_dir_all(account_dir(account))
+}
+
+/// Writes a file through a temporary file in the same directory and renames it
+/// into place. On Unix the temporary file is created owner-read-write only,
+/// before any bytes are written, so the file is never readable by others.
+#[cfg(unix)]
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("tmp");
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, path)
+}
+
+#[cfg(not(unix))]
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
+    let _ = fs::remove_file(&tmp);
     fs::write(&tmp, bytes)?;
     fs::rename(&tmp, path)
 }
@@ -50,7 +96,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Remembers which account a directory belongs to and which homeserver it uses.
 pub fn remember(account: &str, homeserver: &str) -> std::io::Result<()> {
     let dir = account_dir(account);
-    fs::create_dir_all(&dir)?;
+    create_account_dir(account)?;
     write_atomic(&dir.join("account"), account.as_bytes())?;
     write_atomic(&dir.join("homeserver"), homeserver.as_bytes())
 }
@@ -94,21 +140,8 @@ pub fn session_json(account: &str) -> Option<String> {
 /// Saves the login of one account. Used once, right after a successful login.
 pub fn set_session_json(account: &str, json: &str) -> std::io::Result<()> {
     let dir = account_dir(account);
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("session.json");
-    write_atomic(&path, json.as_bytes())?;
-    restrict_permissions(&path)
-}
-
-#[cfg(unix)]
-fn restrict_permissions(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+    create_account_dir(account)?;
+    write_atomic(&dir.join("session.json"), json.as_bytes())
 }
 
 /// The recovery key of the key backup, if the user gave one. It unlocks the
@@ -128,10 +161,8 @@ pub fn recovery_key_of(account: &str) -> Option<String> {
 /// is readable by its owner only.
 pub fn set_recovery_key(account: &str, key: &str) -> std::io::Result<()> {
     let dir = account_dir(account);
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("recovery-key");
-    write_atomic(&path, key.trim().as_bytes())?;
-    restrict_permissions(&path)
+    create_account_dir(account)?;
+    write_atomic(&dir.join("recovery-key"), key.trim().as_bytes())
 }
 
 /// Whether the store of an account was created without a passphrase.
@@ -146,6 +177,7 @@ pub fn store_is_plain(account: &str) -> bool {
 
 /// Records how the store was created. Called once, right after the login.
 pub fn set_store_plain(account: &str, plain: bool) -> std::io::Result<()> {
+    create_account_dir(account)?;
     let path = account_dir(account).join("store-plain");
     if plain {
         fs::write(path, b"")?;

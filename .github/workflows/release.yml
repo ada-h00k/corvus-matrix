@@ -1,17 +1,20 @@
 name: Release assets
 
 # Builds the backend for every supported platform and attaches the archives
-# and their checksums to the GitHub release. On a published release the tag
-# is the release tag; a manual run names the release tag as input.
+# and their checksums to the GitHub release. A pushed version tag starts the
+# build; a manual run names the release tag as input. The release is created
+# as a draft, gets its assets, and is published afterwards: an immutable
+# release cannot receive assets once it is published.
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
         description: Release tag that receives the files
         required: true
-        default: v0.1.0
+        default: v1.0.1
 
 permissions:
   contents: read
@@ -44,7 +47,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
@@ -116,7 +119,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Download build outputs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -156,7 +159,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euxo pipefail
           tag="$RELEASE_TAG"
@@ -164,5 +167,12 @@ jobs:
             echo "invalid release tag: $tag" >&2
             exit 1
           fi
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --draft --title "corvus-matrix ${version}" --generate-notes
+          fi
           gh release upload "$tag" dist/* --clobber
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = "true" ]; then
+            gh release edit "$tag" --draft=false
+          fi
           gh release view "$tag" --json url,assets --jq '{url, files: [.assets[].name]}'

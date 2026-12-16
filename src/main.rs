@@ -131,7 +131,7 @@ fn describe() -> serde_json::Value {
         "program": NAME,
         "programVersion": VERSION,
         "accounts": accounts::list(),
-        // A capability that is missing is off. These are the ones v0.1 really
+        // A capability that is missing is off. These are the ones this version really
         // implements; everything else (reactions, deletes, polls, stickers) is
         // absent rather than half-working.
         "capabilities": [

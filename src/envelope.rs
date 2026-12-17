@@ -12,6 +12,8 @@
 
 use serde_json::{json, Value};
 
+use crate::mentions::MentionRange;
+
 /// One attachment, in the shape the envelope carries.
 #[derive(Debug, Default, Clone)]
 pub struct Attachment {
@@ -44,6 +46,26 @@ pub struct Incoming {
     pub own: bool,
     /// The timestamp of the original message this event edits, if it is an edit.
     pub edit_of: Option<i64>,
+    /// Mention ranges in `body`, with Matrix user ids.
+    pub mentions: Vec<MentionRange>,
+}
+
+fn add_mentions(data: &mut Value, mentions: &[MentionRange]) {
+    if mentions.is_empty() {
+        return;
+    }
+    data["mentions"] = Value::Array(
+        mentions
+            .iter()
+            .map(|mention| {
+                json!({
+                    "start": mention.start,
+                    "length": mention.length,
+                    "uuid": mention.user_id,
+                })
+            })
+            .collect(),
+    );
 }
 
 impl Incoming {
@@ -68,6 +90,7 @@ impl Incoming {
             if self.group {
                 data["groupInfo"] = json!({"groupId": self.room_id, "groupName": self.group_name});
             }
+            add_mentions(&mut data, &self.mentions);
             let edit = json!({"targetSentTimestamp": target_ts, "dataMessage": data});
             if self.own {
                 return Some(json!({
@@ -98,6 +121,7 @@ impl Incoming {
         if self.group {
             data["groupInfo"] = json!({"groupId": self.room_id, "groupName": self.group_name});
         }
+        add_mentions(&mut data, &self.mentions);
         if !self.attachments.is_empty() {
             data["attachments"] = Value::Array(
                 self.attachments
@@ -168,6 +192,7 @@ mod tests {
             attachments: Vec::new(),
             own: false,
             edit_of: None,
+            mentions: Vec::new(),
         }
     }
 
@@ -253,6 +278,22 @@ mod tests {
         assert_eq!(envelope["editMessage"]["dataMessage"]["timestamp"], json!(1_700_000_000_000i64));
         assert_eq!(envelope["sourceUuid"], json!("@alice:example.org"));
         assert!(envelope.get("dataMessage").is_none());
+    }
+
+    #[test]
+    fn mention_metadata_is_written_into_the_data_message() {
+        let mut message = direct();
+        message.body = "@Alice hi".into();
+        message.mentions.push(MentionRange {
+            start: 0,
+            length: 6,
+            user_id: "@alice:example.org".into(),
+        });
+        let envelope = message.to_envelope().expect("a mention");
+        assert_eq!(
+            envelope["dataMessage"]["mentions"],
+            json!([{"start": 0, "length": 6, "uuid": "@alice:example.org"}])
+        );
     }
 
     #[test]

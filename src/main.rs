@@ -17,6 +17,7 @@ mod accounts;
 mod envelope;
 mod identity;
 mod matrix;
+mod mentions;
 mod protocol;
 
 use serde_json::json;
@@ -143,7 +144,8 @@ fn describe() -> serde_json::Value {
             "avatars",
             "profiles",
             "receipts",
-            "typing"
+            "typing",
+            "mentions"
         ]
     })
 }

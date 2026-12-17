@@ -11,7 +11,7 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
              └──────────────────────────────▶  corvus-matrix  (Matrix)
 ```
 
-## What works in 1.1
+## What works in 1.2
 
 | Area | State |
 | --- | --- |
@@ -19,6 +19,7 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
 | Encrypted rooms (Olm/Megolm through the Matrix Rust SDK) | yes |
 | Direct chats and group rooms, inviting people into a group | yes |
 | Text messages, replies (as quotes) | yes |
+| Mentions in groups (`@name`, with `m.mentions` and HTML pill) | yes |
 | Send and receive files, images, audio, video, also in encrypted rooms | yes |
 | Avatars for people and rooms | yes |
 | Read receipts and typing notices (sent and received) | yes |
@@ -121,7 +122,7 @@ keeps at most two arenas. None of this changes what the backend can do.
 `corvus-matrix` implements the `corvus-cli` protocol as Corvus uses it today:
 
 ```
-corvus-matrix --version                        # "corvus-matrix 1.1.0"
+corvus-matrix --version                        # "corvus-matrix 1.2.0"
 corvus-matrix describe                         # identity + capabilities as JSON
 corvus-matrix -o json listAccounts             # [{"number": "@you:example.org"}]
 corvus-matrix -a @you:example.org jsonRpc      # the session
@@ -181,7 +182,7 @@ takes the answer of the dialog.
 
 `describe` is the handshake the plan in the Corvus repository
 (`docs/MULTIMESSENGER.md`) describes. Corvus 1.9 still decides features from the
-version line, so `corvus-matrix` reports `1.1.0` and an empty Signal version,
+version line, so `corvus-matrix` reports `1.2.0` and an empty Signal version,
 which turns the Signal-only controls off.
 
 ## Known limits

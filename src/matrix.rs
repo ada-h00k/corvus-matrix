@@ -34,7 +34,7 @@ use matrix_sdk::ruma::events::room::member::{
 };
 use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
 use matrix_sdk::ruma::events::room::MediaSource;
-use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent};
+use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent, Mentions};
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::ruma::events::SyncStateEvent;
 use matrix_sdk::ruma::room::RoomType;
@@ -402,19 +402,32 @@ impl Session {
         // A Matrix edit is a message event with an `m.replace` relation and the
         // new content. Corvus expects it as an edit envelope that names the
         // original message by the timestamp it gave it.
-        let (body, edit_of) = if let Some(Relation::Replacement(replacement)) = &event.content.relates_to {
-            let target_ts = {
-                let mut identity = self.identity.lock().expect("identity lock");
-                identity.remember_edit(event.event_id.as_str(), replacement.event_id.as_str());
-                identity.timestamp_of(&room_id, event.event_id.as_str())
+        let (body, edit_of, formatted, mentioned_users) =
+            if let Some(Relation::Replacement(replacement)) = &event.content.relates_to {
+                let target_ts = {
+                    let mut identity = self.identity.lock().expect("identity lock");
+                    identity.remember_edit(event.event_id.as_str(), replacement.event_id.as_str());
+                    identity.timestamp_of(&room_id, event.event_id.as_str())
+                };
+                // An edit of a message that never reached this device has nothing
+                // to apply to.
+                let target_ts = target_ts?;
+                let msgtype = &replacement.new_content.msgtype;
+                (
+                    body_of(msgtype),
+                    Some(target_ts),
+                    formatted_of(msgtype),
+                    mention_ids(replacement.new_content.mentions.as_ref().or(event.content.mentions.as_ref())),
+                )
+            } else {
+                (
+                    body_of(&event.content.msgtype),
+                    None,
+                    formatted_of(&event.content.msgtype),
+                    mention_ids(event.content.mentions.as_ref()),
+                )
             };
-            // An edit of a message that never reached this device has nothing
-            // to apply to.
-            let target_ts = target_ts?;
-            (body_of(&replacement.new_content.msgtype), Some(target_ts))
-        } else {
-            (body_of(&event.content.msgtype), None)
-        };
+        let mentions = crate::mentions::incoming(&body, formatted, &mentioned_users);
 
         let ts = {
             let mut identity = self.identity.lock().expect("identity lock");
@@ -440,6 +453,7 @@ impl Session {
             attachments,
             own,
             edit_of,
+            mentions,
         };
         let envelope = incoming.to_envelope()?;
         Some(protocol::notification("receive", json!({"envelope": envelope})).to_string())
@@ -703,7 +717,7 @@ impl Session {
             };
             let target_id = EventId::parse(&target)
                 .map_err(|_| fail(format!("not an event id: {target}")))?;
-            let content = RoomMessageEventContent::text_plain(&text)
+            let content = message_content(&text, params)?
                 .make_replacement(ReplacementMetadata::new(target_id, None));
             let answer = room
                 .send(content)
@@ -721,7 +735,7 @@ impl Session {
         }
 
         if !text.trim().is_empty() {
-            let mut content = RoomMessageEventContent::text_plain(&text);
+            let mut content = message_content(&text, params)?;
             if let Some(reply_ts) = params.get("quoteTimestamp").and_then(Value::as_i64) {
                 let target = {
                     let identity = self.identity.lock().expect("identity lock");
@@ -1733,6 +1747,50 @@ fn body_of(msgtype: &MessageType) -> String {
         // above the attachment row.
         other => other.body().to_owned(),
     }
+}
+
+fn formatted_of(msgtype: &MessageType) -> Option<&str> {
+    match msgtype {
+        MessageType::Text(text) => text.formatted.as_ref().map(|body| body.body.as_str()),
+        MessageType::Emote(text) => text.formatted.as_ref().map(|body| body.body.as_str()),
+        MessageType::Notice(text) => text.formatted.as_ref().map(|body| body.body.as_str()),
+        _ => None,
+    }
+}
+
+fn mention_ids(mentions: Option<&Mentions>) -> Vec<String> {
+    mentions
+        .map(|mentions| mentions.user_ids.iter().map(ToString::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Builds the message content for an outgoing message, with Matrix mention
+/// metadata and an HTML body when Corvus passed mention ranges.
+fn message_content(text: &str, params: &Map<String, Value>) -> Result<RoomMessageEventContent, String> {
+    let items: Vec<String> = match params.get("mention") {
+        Some(Value::Array(values)) => values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::String(value)) => vec![value.clone()],
+        _ => Vec::new(),
+    };
+    if items.is_empty() {
+        return Ok(RoomMessageEventContent::text_plain(text));
+    }
+    let built = crate::mentions::outgoing(text, &items)?;
+    let Some(built) = built else {
+        return Ok(RoomMessageEventContent::text_plain(text));
+    };
+    let mut user_ids = Vec::new();
+    for raw in &built.user_ids {
+        let user = UserId::parse(raw).map_err(|_| fail(format!("not a user id: {raw}")))?;
+        user_ids.push(user.to_owned());
+    }
+    let mut content = RoomMessageEventContent::text_html(&built.body, &built.formatted_body);
+    content.mentions = Some(Mentions::with_user_ids(user_ids));
+    Ok(content)
 }
 
 /// The file source of a message, for a plain or an encrypted file.

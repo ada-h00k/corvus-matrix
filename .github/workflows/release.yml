@@ -14,7 +14,7 @@ on:
       tag:
         description: Release tag that receives the files
         required: true
-        default: v1.2.0
+        default: v1.2.1
 
 permissions:
   contents: read

@@ -71,7 +71,10 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "describe" => {
-            println!("{}", serde_json::to_string_pretty(&describe()).expect("a JSON value"));
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&describe()).expect("a JSON value")
+            );
             Ok(())
         }
         "login" => matrix::login(&args[1..]),
@@ -92,7 +95,10 @@ fn run(args: &[String]) -> Result<(), String> {
                     .ok_or("jsonRpc needs an account (-a <user id>)")?;
                 return matrix::daemon(&account);
             }
-            Err(format!("unknown command \"{}\"; try --help", args.join(" ")))
+            Err(format!(
+                "unknown command \"{}\"; try --help",
+                args.join(" ")
+            ))
         }
     }
 }
@@ -133,8 +139,8 @@ fn describe() -> serde_json::Value {
         "programVersion": VERSION,
         "accounts": accounts::list(),
         // A capability that is missing is off. These are the ones this version really
-        // implements; everything else (reactions, deletes, polls, stickers) is
-        // absent rather than half-working.
+        // implements; everything else (reactions, polls, stickers) is absent rather
+        // than half-working.
         "capabilities": [
             "text",
             "attachments",

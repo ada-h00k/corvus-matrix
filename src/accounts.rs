@@ -195,7 +195,9 @@ pub fn set_store_plain(account: &str, plain: bool) -> std::io::Result<()> {
 /// order is the directory order (stable enough and cheap).
 pub fn list() -> Vec<String> {
     let base = root().join("accounts");
-    let Ok(entries) = fs::read_dir(&base) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(&base) else {
+        return Vec::new();
+    };
     let mut accounts: Vec<String> = entries
         .filter_map(Result::ok)
         .filter(|entry| entry.path().is_dir())

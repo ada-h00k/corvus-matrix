@@ -55,15 +55,15 @@ pub fn notification(method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn reads_a_request_and_keeps_its_id() {
-        let request = parse_request(r#"{"jsonrpc":"2.0","id":7,"method":"send","params":{"message":"hi"}}"#)
-            .expect("a valid request");
+        let request =
+            parse_request(r#"{"jsonrpc":"2.0","id":7,"method":"send","params":{"message":"hi"}}"#)
+                .expect("a valid request");
         assert_eq!(request.method, "send");
         assert_eq!(request.id, Some(json!(7)));
         assert_eq!(request.params["message"], json!("hi"));

@@ -23,8 +23,8 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
 | Send and receive files, images, audio, video, also in encrypted rooms | yes |
 | Avatars for people and rooms | yes |
 | Read receipts and typing notices (sent and received) | yes |
-| Editing the text of a message | yes |
-| Reactions, deletes, polls, pins, stickers | no |
+| Editing and deleting messages for everyone | yes |
+| Reactions, polls, pins, stickers | no |
 | View Once, disappearing messages, safety numbers, history import | no — these do not exist in Matrix |
 | Device verification (seven emojis, started from Corvus) | yes |
 | Key backup | yes, with the recovery key |

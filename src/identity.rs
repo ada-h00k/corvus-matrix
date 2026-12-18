@@ -44,9 +44,16 @@ pub struct Identity {
 impl Identity {
     pub fn load(dir: &Path) -> Identity {
         let path = dir.join("identity.json");
-        let mut identity = Identity { path: Some(path.clone()), ..Identity::default() };
-        let Ok(text) = fs::read_to_string(&path) else { return identity };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else { return identity };
+        let mut identity = Identity {
+            path: Some(path.clone()),
+            ..Identity::default()
+        };
+        let Ok(text) = fs::read_to_string(&path) else {
+            return identity;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            return identity;
+        };
         // Older files hold the room map alone; the current file names both maps.
         if value.get("rooms").is_some() || value.get("edits").is_some() {
             if let Ok(stored) = serde_json::from_value::<Stored>(value) {
@@ -64,8 +71,13 @@ impl Identity {
     /// Writes the maps back. Called after a new mapping, not on every read.
     pub fn save(&self) {
         let Some(path) = &self.path else { return };
-        let stored = Stored { rooms: self.rooms.clone(), edits: self.edits.clone() };
-        let Ok(text) = serde_json::to_string(&stored) else { return };
+        let stored = Stored {
+            rooms: self.rooms.clone(),
+            edits: self.edits.clone(),
+        };
+        let Ok(text) = serde_json::to_string(&stored) else {
+            return;
+        };
         let tmp = path.with_extension("tmp");
         // A failed write costs one quote or one reaction later, never a message,
         // so it is not worth interrupting the conversation for.
@@ -200,6 +212,9 @@ mod tests {
         identity.remember_edit("$edit2", "$edit");
         assert_eq!(identity.target_event_for("!r:s", second_ts), Some("$orig"));
         assert_eq!(identity.timestamp_of("!r:s", "$edit2"), Some(original_ts));
-        assert_eq!(identity.locate(edit_ts), Some(("!r:s".into(), "$orig".into())));
+        assert_eq!(
+            identity.locate(edit_ts),
+            Some(("!r:s".into(), "$orig".into()))
+        );
     }
 }

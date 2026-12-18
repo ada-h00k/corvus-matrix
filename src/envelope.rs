@@ -213,8 +213,14 @@ mod tests {
         message.group_name = "Team".into();
         message.body = "hi all".into();
         let envelope = message.to_envelope().expect("a message");
-        assert_eq!(envelope["dataMessage"]["groupInfo"]["groupId"], json!("!room:example.org"));
-        assert_eq!(envelope["dataMessage"]["groupInfo"]["groupName"], json!("Team"));
+        assert_eq!(
+            envelope["dataMessage"]["groupInfo"]["groupId"],
+            json!("!room:example.org")
+        );
+        assert_eq!(
+            envelope["dataMessage"]["groupInfo"]["groupName"],
+            json!("Team")
+        );
     }
 
     #[test]
@@ -253,8 +259,14 @@ mod tests {
             json!("@alice:example.org")
         );
         // The body sits in the sentMessage itself, like in signal-cli's envelope.
-        assert_eq!(envelope["syncMessage"]["sentMessage"]["message"], json!("hello"));
-        assert_eq!(envelope["syncMessage"]["sentMessage"]["expiresInSeconds"], json!(0));
+        assert_eq!(
+            envelope["syncMessage"]["sentMessage"]["message"],
+            json!("hello")
+        );
+        assert_eq!(
+            envelope["syncMessage"]["sentMessage"]["expiresInSeconds"],
+            json!(0)
+        );
         assert!(envelope["dataMessage"].is_null(), "not a plain dataMessage");
     }
 
@@ -273,9 +285,18 @@ mod tests {
         message.body = "new text".into();
         message.edit_of = Some(1_700_000_000_000);
         let envelope = message.to_envelope().expect("an edit");
-        assert_eq!(envelope["editMessage"]["targetSentTimestamp"], json!(1_700_000_000_000i64));
-        assert_eq!(envelope["editMessage"]["dataMessage"]["message"], json!("new text"));
-        assert_eq!(envelope["editMessage"]["dataMessage"]["timestamp"], json!(1_700_000_000_000i64));
+        assert_eq!(
+            envelope["editMessage"]["targetSentTimestamp"],
+            json!(1_700_000_000_000i64)
+        );
+        assert_eq!(
+            envelope["editMessage"]["dataMessage"]["message"],
+            json!("new text")
+        );
+        assert_eq!(
+            envelope["editMessage"]["dataMessage"]["timestamp"],
+            json!(1_700_000_000_000i64)
+        );
         assert_eq!(envelope["sourceUuid"], json!("@alice:example.org"));
         assert!(envelope.get("dataMessage").is_none());
     }
@@ -305,7 +326,13 @@ mod tests {
         message.edit_of = Some(1_700_000_000_000);
         let sent = &message.to_envelope().expect("an edit")["syncMessage"]["sentMessage"];
         assert_eq!(sent["destinationNumber"], json!("@bob:example.org"));
-        assert_eq!(sent["editMessage"]["targetSentTimestamp"], json!(1_700_000_000_000i64));
-        assert_eq!(sent["editMessage"]["dataMessage"]["message"], json!("new text"));
+        assert_eq!(
+            sent["editMessage"]["targetSentTimestamp"],
+            json!(1_700_000_000_000i64)
+        );
+        assert_eq!(
+            sent["editMessage"]["dataMessage"]["message"],
+            json!("new text")
+        );
     }
 }

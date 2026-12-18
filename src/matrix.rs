@@ -11,42 +11,47 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
+use futures_util::StreamExt;
 use matrix_sdk::attachment::AttachmentConfig;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
+use matrix_sdk::deserialized_responses::SyncOrStrippedState;
+use matrix_sdk::encryption::verification::{
+    SasState, SasVerification, VerificationRequest, VerificationRequestState,
+};
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::{MessagesOptions, Room};
-use matrix_sdk::deserialized_responses::SyncOrStrippedState;
 use matrix_sdk::ruma::api::client::directory::get_public_rooms_filtered::v3::Request as PublicRoomsRequest;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
-use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoomRequest, RoomPreset};
+use matrix_sdk::ruma::api::client::room::create_room::v3::{
+    Request as CreateRoomRequest, RoomPreset,
+};
 use matrix_sdk::ruma::directory::{Filter as DirectoryFilter, PublicRoomsChunk};
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
-use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::events::relation::{InReplyTo, Reply};
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+use matrix_sdk::ruma::events::room::member::{
+    MembershipState, OriginalSyncRoomMemberEvent, StrippedRoomMemberEvent,
+};
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, Relation, ReplacementMetadata,
     RoomMessageEventContent,
 };
-use matrix_sdk::ruma::events::room::member::{
-    MembershipState, OriginalSyncRoomMemberEvent, StrippedRoomMemberEvent,
-};
 use matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels;
+use matrix_sdk::ruma::events::room::redaction::OriginalSyncRoomRedactionEvent;
 use matrix_sdk::ruma::events::room::MediaSource;
-use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent, Mentions};
+use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::ruma::events::SyncStateEvent;
+use matrix_sdk::ruma::events::{
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent, Mentions,
+};
 use matrix_sdk::ruma::room::RoomType;
 use matrix_sdk::ruma::{
     EventId, OwnedEventId, OwnedRoomOrAliasId, OwnedServerName, OwnedUserId, RoomId, RoomOrAliasId,
     ServerName, UInt, UserId,
 };
-use matrix_sdk::encryption::verification::{
-    SasState, SasVerification, VerificationRequest, VerificationRequestState,
-};
 use matrix_sdk::{Client, SqliteStoreConfig};
-use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -108,7 +113,9 @@ fn fail(message: impl Into<String>) -> String {
 /// Matrix store, so the session keys and the message store are as protected as
 /// the chat history.
 fn store_passphrase() -> Option<String> {
-    std::env::var("CORVUS_CLI_SECRET").ok().filter(|secret| !secret.is_empty())
+    std::env::var("CORVUS_CLI_SECRET")
+        .ok()
+        .filter(|secret| !secret.is_empty())
 }
 
 /// Opens the local store of an account and connects to its homeserver.
@@ -124,7 +131,11 @@ async fn connect(account: &str, homeserver: &str) -> Result<Client, String> {
         .map_err(|e| fail(format!("cannot create {}: {e}", dir.display())))?;
     // The passphrase of a store cannot change after it was created, so an account
     // that was logged in from a terminal (no Corvus secret) keeps its plain store.
-    let passphrase = if accounts::store_is_plain(account) { None } else { store_passphrase() };
+    let passphrase = if accounts::store_is_plain(account) {
+        None
+    } else {
+        store_passphrase()
+    };
     if accounts::store_is_plain(account) && store_passphrase().is_some() {
         eprintln!(
             "corvus-matrix: the store of {account} is not encrypted (it was created without the Corvus secret); \
@@ -164,7 +175,9 @@ fn require_https_homeserver(homeserver: &str) -> Result<(), String> {
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     if host.is_empty() || host.chars().any(char::is_whitespace) {
-        return Err(fail(format!("not a valid homeserver address: {homeserver:?}")));
+        return Err(fail(format!(
+            "not a valid homeserver address: {homeserver:?}"
+        )));
     }
     Ok(())
 }
@@ -188,18 +201,22 @@ impl Session {
         let dir = accounts::account_dir(account);
         let homeserver = accounts::homeserver_of(account)
             .ok_or_else(|| fail(format!("{account} is not a corvus-matrix account")))?;
-        let stored = accounts::session_json(account)
-            .ok_or_else(|| fail(format!("{account} is not logged in; run `corvus-matrix login`")))?;
+        let stored = accounts::session_json(account).ok_or_else(|| {
+            fail(format!(
+                "{account} is not logged in; run `corvus-matrix login`"
+            ))
+        })?;
         let session: MatrixSession = serde_json::from_str(&stored).map_err(|e| {
             fail(format!(
                 "the saved Matrix login of {account} is unreadable ({e}); run `corvus-matrix login` again"
             ))
         })?;
         let client = connect(account, &homeserver).await?;
-        client
-            .restore_session(session)
-            .await
-            .map_err(|e| fail(format!("cannot restore the Matrix session of {account}: {e}")))?;
+        client.restore_session(session).await.map_err(|e| {
+            fail(format!(
+                "cannot restore the Matrix session of {account}: {e}"
+            ))
+        })?;
         Ok(Session {
             client,
             account: account.to_owned(),
@@ -225,14 +242,17 @@ impl Session {
     /// official clients do when a chat is opened.
     async fn room_for(&self, params: &Map<String, Value>) -> Result<Room, String> {
         if let Some(room_id) = self.room_id_of(params) {
-            let id = RoomId::parse(&room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
+            let id =
+                RoomId::parse(&room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
             return self
                 .client
                 .get_room(&id)
                 .ok_or_else(|| fail(format!("unknown room {room_id}")));
         }
-        let recipient = param(params, &["recipient", "recipients"]).ok_or_else(|| fail("no recipient"))?;
-        let user = UserId::parse(recipient).map_err(|_| fail(format!("not a user id: {recipient}")))?;
+        let recipient =
+            param(params, &["recipient", "recipients"]).ok_or_else(|| fail("no recipient"))?;
+        let user =
+            UserId::parse(recipient).map_err(|_| fail(format!("not a user id: {recipient}")))?;
         self.direct_room_or_create(&user).await
     }
 
@@ -280,10 +300,15 @@ impl Session {
                 continue;
             }
             let hit = if !room.direct_targets().is_empty() {
-                room.direct_targets().iter().any(|target| target.as_str() == user.as_str())
+                room.direct_targets()
+                    .iter()
+                    .any(|target| target.as_str() == user.as_str())
             } else {
                 // A room nobody tagged as direct: two people in it is a direct chat.
-                match room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
+                match room
+                    .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
+                    .await
+                {
                     Ok(members) => {
                         members.len() == 2 && members.iter().any(|member| member.user_id() == user)
                     }
@@ -301,8 +326,14 @@ impl Session {
     /// The peer of a direct room, from our side.
     async fn peer_of(&self, room: &Room) -> Option<OwnedUserId> {
         let me = self.client.user_id()?;
-        let members = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await.ok()?;
-        members.iter().map(|member| member.user_id().to_owned()).find(|user| user != me)
+        let members = room
+            .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
+            .await
+            .ok()?;
+        members
+            .iter()
+            .map(|member| member.user_id().to_owned())
+            .find(|user| user != me)
     }
 
     /// The name of a room for the chat list.
@@ -311,15 +342,26 @@ impl Session {
     /// of the joined members, the way the official clients name a room nobody
     /// gave a name to. The room id is only the last resort.
     async fn room_title(&self, room: &Room) -> String {
-        if let Some(name) = room.name().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) {
+        if let Some(name) = room
+            .name()
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+        {
             return name;
         }
         let me = self.client.user_id();
         let mut names: Vec<String> = Vec::new();
-        if let Ok(members) = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
+        if let Ok(members) = room
+            .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
+            .await
+        {
             for member in members.iter().filter(|member| Some(member.user_id()) != me) {
                 let name = member.name().trim().to_owned();
-                let label = if name.is_empty() { member.user_id().localpart().to_owned() } else { name };
+                let label = if name.is_empty() {
+                    member.user_id().localpart().to_owned()
+                } else {
+                    name
+                };
                 if !names.contains(&label) {
                     names.push(label);
                 }
@@ -353,11 +395,18 @@ impl Session {
         // far: counting members alone would hide a fresh group until someone
         // accepts the invitation, and Corvus would never show it. An empty name
         // (a redacted name event) is no name.
-        if room.name().map(|name| !name.trim().is_empty()).unwrap_or(false) {
+        if room
+            .name()
+            .map(|name| !name.trim().is_empty())
+            .unwrap_or(false)
+        {
             return true;
         }
         // A direct chat nobody tagged: two joined people, no name.
-        match room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
+        match room
+            .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
+            .await
+        {
             Ok(members) => members.len() != 2,
             // Without a member list there is no reason to call it a direct chat:
             // a group key always finds its room again, a direct key does not.
@@ -368,7 +417,11 @@ impl Session {
     // ---- receive -------------------------------------------------------
 
     /// Turns one room message into a Corvus notification line.
-    async fn notification_for(&self, room: &Room, event: &OriginalSyncRoomMessageEvent) -> Option<String> {
+    async fn notification_for(
+        &self,
+        room: &Room,
+        event: &OriginalSyncRoomMessageEvent,
+    ) -> Option<String> {
         // A space is not a chat: a line there would open an empty chat.
         if room.is_space() {
             return None;
@@ -394,7 +447,11 @@ impl Session {
 
         // The chat list shows the room's name: a message can create the chat in
         // Corvus before the room list arrives, and it must not be called "Group".
-        let group_name = if group { self.room_title(room).await } else { String::new() };
+        let group_name = if group {
+            self.room_title(room).await
+        } else {
+            String::new()
+        };
 
         let origin_ms = i64::try_from(u64::from(event.origin_server_ts.0)).unwrap_or(0);
         let room_id = room.room_id().to_string();
@@ -417,7 +474,13 @@ impl Session {
                     body_of(msgtype),
                     Some(target_ts),
                     formatted_of(msgtype),
-                    mention_ids(replacement.new_content.mentions.as_ref().or(event.content.mentions.as_ref())),
+                    mention_ids(
+                        replacement
+                            .new_content
+                            .mentions
+                            .as_ref()
+                            .or(event.content.mentions.as_ref()),
+                    ),
                 )
             } else {
                 (
@@ -456,6 +519,83 @@ impl Session {
             mentions,
         };
         let envelope = incoming.to_envelope()?;
+        Some(protocol::notification("receive", json!({"envelope": envelope})).to_string())
+    }
+
+    /// Turns a Matrix redaction into a Corvus delete notification.
+    ///
+    /// Corvus names a message by the timestamp it gave it, so the redacted
+    /// event id goes through the identity map. A redaction of an event this
+    /// device never saw has no timestamp and is ignored.
+    async fn redaction_notification(
+        &self,
+        room: &Room,
+        event: &OriginalSyncRoomRedactionEvent,
+    ) -> Option<String> {
+        if room.is_space() {
+            return None;
+        }
+        let redacted = event.redacts.as_ref().or(event.content.redacts.as_ref())?;
+        let room_id = room.room_id().to_string();
+        let target_ts = {
+            let identity = self.identity.lock().expect("identity lock");
+            identity.timestamp_of(&room_id, redacted.as_str())?
+        };
+        let me = self.client.user_id();
+        let own = me == Some(&event.sender);
+        let group = self.is_group(room).await;
+        let member = room.get_member_no_sync(&event.sender).await.ok().flatten();
+        let sender_name = member
+            .as_ref()
+            .map(|m| m.name().to_owned())
+            .unwrap_or_else(|| event.sender.localpart().to_owned());
+        let peer = if group {
+            None
+        } else if own {
+            match self.cached_dm_peer(room.room_id().as_str()) {
+                Some(user) => Some(user),
+                None => self.peer_of(room).await.map(|user| user.to_string()),
+            }
+        } else {
+            Some(event.sender.to_string())
+        };
+        let group_name = if group {
+            self.room_title(room).await
+        } else {
+            String::new()
+        };
+        let origin_ms = i64::try_from(u64::from(event.origin_server_ts.0)).unwrap_or(0);
+        let delete = json!({"remoteDelete": {"timestamp": target_ts}});
+
+        let envelope = if own {
+            let mut sent = json!({
+                "destinationNumber": peer.unwrap_or_default(),
+                "timestamp": origin_ms,
+            });
+            if group {
+                sent["groupInfo"] = json!({"groupId": room_id, "groupName": group_name});
+            }
+            sent["remoteDelete"] = delete["remoteDelete"].clone();
+            json!({
+                "source": event.sender.to_string(),
+                "sourceUuid": event.sender.to_string(),
+                "sourceName": sender_name,
+                "timestamp": origin_ms,
+                "syncMessage": {"sentMessage": sent},
+            })
+        } else {
+            let mut data = delete;
+            if group {
+                data["groupInfo"] = json!({"groupId": room_id, "groupName": group_name});
+            }
+            json!({
+                "source": event.sender.to_string(),
+                "sourceUuid": event.sender.to_string(),
+                "sourceName": sender_name,
+                "timestamp": origin_ms,
+                "dataMessage": data,
+            })
+        };
         Some(protocol::notification("receive", json!({"envelope": envelope})).to_string())
     }
 
@@ -499,10 +639,18 @@ impl Session {
         let mut lines = Vec::new();
         for user in &active {
             let name = match room.get_member_no_sync(user).await {
-                Ok(Some(member)) if !member.name().trim().is_empty() => member.name().trim().to_owned(),
+                Ok(Some(member)) if !member.name().trim().is_empty() => {
+                    member.name().trim().to_owned()
+                }
                 _ => user.localpart().to_owned(),
             };
-            lines.push(typing_notification(&room_id, group, user.as_str(), &name, true));
+            lines.push(typing_notification(
+                &room_id,
+                group,
+                user.as_str(),
+                &name,
+                true,
+            ));
         }
         for user in stopped {
             let name = match UserId::parse(&user) {
@@ -571,16 +719,25 @@ impl Session {
             }
             let mut options = MessagesOptions::backward();
             options.limit = UInt::from(PER_ROOM);
-            let Ok(messages) = room.messages(options).await else { continue };
+            let Ok(messages) = room.messages(options).await else {
+                continue;
+            };
 
             // `dir=backward` answers newest first; Corvus reads a chat oldest first.
             let mut lines = Vec::new();
             for event in messages.chunk.iter().rev() {
-                let Ok(seen) = event.kind.raw().deserialize() else { continue };
-                let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(message)) = seen else {
+                let Ok(seen) = event.kind.raw().deserialize() else {
                     continue;
                 };
-                let Some(original) = message.as_original() else { continue };
+                let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                    message,
+                )) = seen
+                else {
+                    continue;
+                };
+                let Some(original) = message.as_original() else {
+                    continue;
+                };
                 if let Some(line) = self.notification_for(&room, original).await {
                     lines.push(line);
                 }
@@ -599,59 +756,79 @@ impl Session {
     fn register_handlers(&self, out: mpsc::Sender<String>) {
         let session = self.clone();
         let messages = out.clone();
-        self.client.add_event_handler(move |event: OriginalSyncRoomMessageEvent, room: Room| {
-            let session = session.clone();
-            let out = messages.clone();
-            async move {
-                if let Some(line) = session.notification_for(&room, &event).await {
-                    let _ = out.send(line).await;
+        self.client
+            .add_event_handler(move |event: OriginalSyncRoomMessageEvent, room: Room| {
+                let session = session.clone();
+                let out = messages.clone();
+                async move {
+                    if let Some(line) = session.notification_for(&room, &event).await {
+                        let _ = out.send(line).await;
+                    }
                 }
-            }
-        });
+            });
+
+        let session = self.clone();
+        let redactions = out.clone();
+        self.client
+            .add_event_handler(move |event: OriginalSyncRoomRedactionEvent, room: Room| {
+                let session = session.clone();
+                let out = redactions.clone();
+                async move {
+                    if let Some(line) = session.redaction_notification(&room, &event).await {
+                        let _ = out.send(line).await;
+                    }
+                }
+            });
 
         let session = self.clone();
         let typing = out.clone();
-        self.client.add_event_handler(move |event: SyncTypingEvent, room: Room| {
-            let session = session.clone();
-            let out = typing.clone();
-            async move {
-                for line in session.typing_notifications(&room, &event).await {
-                    let _ = out.send(line).await;
+        self.client
+            .add_event_handler(move |event: SyncTypingEvent, room: Room| {
+                let session = session.clone();
+                let out = typing.clone();
+                async move {
+                    for line in session.typing_notifications(&room, &event).await {
+                        let _ = out.send(line).await;
+                    }
                 }
-            }
-        });
+            });
 
         // A new invitation arrives as stripped state of an invited room. Corvus
         // shows it as a chat with Accept and Decline, so the room list has to be
         // read again.
         let invited = out.clone();
-        self.client.add_event_handler(move |event: StrippedRoomMemberEvent| {
-            let out = invited.clone();
-            async move {
-                if matches!(event.content.membership, MembershipState::Invite) {
-                    let notice = protocol::notification("roomsChanged", json!({}));
-                    let _ = out.send(notice.to_string()).await;
+        self.client
+            .add_event_handler(move |event: StrippedRoomMemberEvent| {
+                let out = invited.clone();
+                async move {
+                    if matches!(event.content.membership, MembershipState::Invite) {
+                        let notice = protocol::notification("roomsChanged", json!({}));
+                        let _ = out.send(notice.to_string()).await;
+                    }
                 }
-            }
-        });
+            });
 
         // An invitation accepted or declined on another device changes our own
         // membership in the room; the room list follows it.
         let me = self.client.user_id().map(|user| user.to_owned());
         let membership = out;
-        self.client.add_event_handler(move |event: OriginalSyncRoomMemberEvent| {
-            let out = membership.clone();
-            let me = me.clone();
-            async move {
-                if me.as_ref() != Some(&event.state_key) {
-                    return;
+        self.client
+            .add_event_handler(move |event: OriginalSyncRoomMemberEvent| {
+                let out = membership.clone();
+                let me = me.clone();
+                async move {
+                    if me.as_ref() != Some(&event.state_key) {
+                        return;
+                    }
+                    if matches!(
+                        event.content.membership,
+                        MembershipState::Join | MembershipState::Leave
+                    ) {
+                        let notice = protocol::notification("roomsChanged", json!({}));
+                        let _ = out.send(notice.to_string()).await;
+                    }
                 }
-                if matches!(event.content.membership, MembershipState::Join | MembershipState::Leave) {
-                    let notice = protocol::notification("roomsChanged", json!({}));
-                    let _ = out.send(notice.to_string()).await;
-                }
-            }
-        });
+            });
     }
 
     // ---- the JSON-RPC methods -----------------------------------------
@@ -682,6 +859,7 @@ impl Session {
             "getAttachment" => self.get_attachment(&params).await,
             "sendReceipt" => self.send_receipt(&params).await,
             "sendTyping" => self.send_typing(&params).await,
+            "remoteDelete" => self.remote_delete(&params).await,
             // Signal-specific: a Matrix device is verified, it has no safety
             // number that could be compared.
             "listIdentities" => Ok(json!([])),
@@ -698,25 +876,35 @@ impl Session {
 
     async fn send(&self, params: &Map<String, Value>) -> Result<Value, String> {
         let room = self.room_for(params).await?;
-        let text = params.get("message").and_then(Value::as_str).unwrap_or("").to_owned();
+        let text = params
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         let room_id = room.room_id().to_string();
         let mut last_event: Option<OwnedEventId> = None;
 
         // An edit replaces the original event (Matrix `m.replace`); Corvus names
         // the message by its latest revision timestamp.
-        if let Some(edit_ts) = params.get("editTimestamp").and_then(Value::as_i64).filter(|ts| *ts > 0) {
+        if let Some(edit_ts) = params
+            .get("editTimestamp")
+            .and_then(Value::as_i64)
+            .filter(|ts| *ts > 0)
+        {
             if text.trim().is_empty() {
                 return Err(fail("an edit needs text"));
             }
             let target = {
                 let identity = self.identity.lock().expect("identity lock");
-                identity.target_event_for(&room_id, edit_ts).map(str::to_owned)
+                identity
+                    .target_event_for(&room_id, edit_ts)
+                    .map(str::to_owned)
             };
             let Some(target) = target else {
                 return Err(fail("the message to edit is not known"));
             };
-            let target_id = EventId::parse(&target)
-                .map_err(|_| fail(format!("not an event id: {target}")))?;
+            let target_id =
+                EventId::parse(&target).map_err(|_| fail(format!("not an event id: {target}")))?;
             let content = message_content(&text, params)?
                 .make_replacement(ReplacementMetadata::new(target_id, None));
             let answer = room
@@ -739,7 +927,9 @@ impl Session {
             if let Some(reply_ts) = params.get("quoteTimestamp").and_then(Value::as_i64) {
                 let target = {
                     let identity = self.identity.lock().expect("identity lock");
-                    identity.target_event_for(&room_id, reply_ts).map(str::to_owned)
+                    identity
+                        .target_event_for(&room_id, reply_ts)
+                        .map(str::to_owned)
                 };
                 if let Some(target) = target {
                     if let Ok(event_id) = EventId::parse(&target) {
@@ -761,7 +951,8 @@ impl Session {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".to_owned());
-                let bytes = std::fs::read(path).map_err(|e| fail(format!("cannot read {name}: {e}")))?;
+                let bytes =
+                    std::fs::read(path).map_err(|e| fail(format!("cannot read {name}: {e}")))?;
                 let content_type = mime_for(&name);
                 let answer = room
                     .send_attachment(name, &content_type, bytes, AttachmentConfig::new())
@@ -791,7 +982,12 @@ impl Session {
             if room.state() != matrix_sdk::RoomState::Joined || self.is_group(&room).await {
                 continue;
             }
-            let Ok(members) = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await else { continue };
+            let Ok(members) = room
+                .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
+                .await
+            else {
+                continue;
+            };
             for member in members {
                 if Some(member.user_id()) == me.as_deref() {
                     continue;
@@ -915,10 +1111,10 @@ impl Session {
         request.preset = Some(RoomPreset::PrivateChat);
         // A room without encryption could never be made encrypted later, so
         // every group starts encrypted.
-        request.initial_state = vec![
-            InitialStateEvent::with_empty_state_key(RoomEncryptionEventContent::with_recommended_defaults())
-                .to_raw_any(),
-        ];
+        request.initial_state = vec![InitialStateEvent::with_empty_state_key(
+            RoomEncryptionEventContent::with_recommended_defaults(),
+        )
+        .to_raw_any()];
         let room = self
             .client
             .create_room(request)
@@ -968,7 +1164,11 @@ impl Session {
             .public_rooms_filtered(request)
             .await
             .map_err(|e| fail(format!("cannot read the public rooms: {e}")))?;
-        let rooms: Vec<Value> = response.chunk.iter().map(|room| self.directory_room(room)).collect();
+        let rooms: Vec<Value> = response
+            .chunk
+            .iter()
+            .map(|room| self.directory_room(room))
+            .collect();
         Ok(json!({
             "rooms": rooms,
             "nextBatch": response.next_batch,
@@ -1027,16 +1227,27 @@ impl Session {
             .map_err(|e| fail(format!("cannot read the rooms of the space: {e}")))?;
         // A redacted or invalid m.space.child is no child any more: that is how
         // a space removes a room from itself.
-        let mut listed: Vec<(String, matrix_sdk::ruma::OwnedRoomId, Vec<OwnedServerName>)> = Vec::new();
+        let mut listed: Vec<(String, matrix_sdk::ruma::OwnedRoomId, Vec<OwnedServerName>)> =
+            Vec::new();
         for raw in events {
-            let Ok(event) = raw.deserialize() else { continue };
+            let Ok(event) = raw.deserialize() else {
+                continue;
+            };
             let (order, id, via) = match event {
-                SyncOrStrippedState::Sync(SyncStateEvent::Original(e)) => {
-                    (e.content.order.map(|o| o.as_str().to_owned()).unwrap_or_default(), e.state_key, e.content.via)
-                }
+                SyncOrStrippedState::Sync(SyncStateEvent::Original(e)) => (
+                    e.content
+                        .order
+                        .map(|o| o.as_str().to_owned())
+                        .unwrap_or_default(),
+                    e.state_key,
+                    e.content.via,
+                ),
                 SyncOrStrippedState::Sync(SyncStateEvent::Redacted(_)) => continue,
                 SyncOrStrippedState::Stripped(e) => (
-                    e.content.order.map(|o| o.as_str().to_owned()).unwrap_or_default(),
+                    e.content
+                        .order
+                        .map(|o| o.as_str().to_owned())
+                        .unwrap_or_default(),
                     e.state_key,
                     e.content.via.unwrap_or_default(),
                 ),
@@ -1118,7 +1329,8 @@ impl Session {
             .trim();
         let target = room_target(raw)
             .ok_or_else(|| fail("not a room id, a room alias or a matrix.to link"))?;
-        let id = RoomOrAliasId::parse(&target).map_err(|_| fail(format!("not a room id: {target}")))?;
+        let id =
+            RoomOrAliasId::parse(&target).map_err(|_| fail(format!("not a room id: {target}")))?;
         // The server name of the target is what a federated room needs as `via`.
         let servers: Vec<OwnedServerName> = target
             .rsplit_once(':')
@@ -1143,10 +1355,18 @@ impl Session {
             .client
             .get_room(&id)
             .ok_or_else(|| fail(format!("unknown room {room_id}")))?;
-        let me = self.client.user_id().ok_or_else(|| fail("not logged in"))?.to_owned();
+        let me = self
+            .client
+            .user_id()
+            .ok_or_else(|| fail("not logged in"))?
+            .to_owned();
         let server = me.server_name().to_owned();
         let mut invited = Vec::new();
-        let users = params.get("userIds").and_then(Value::as_array).cloned().unwrap_or_default();
+        let users = params
+            .get("userIds")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         for raw in users.iter().filter_map(Value::as_str).map(str::trim) {
             if raw.is_empty() {
                 continue;
@@ -1197,17 +1417,27 @@ impl Session {
     /// people in the room and what this account may change.
     async fn room_info(&self, params: &Map<String, Value>) -> Result<Value, String> {
         let room = self.room_for_settings(params).await?;
-        let me = self.client.user_id().ok_or_else(|| fail("not logged in"))?.to_owned();
+        let me = self
+            .client
+            .user_id()
+            .ok_or_else(|| fail("not logged in"))?
+            .to_owned();
         let levels = room.power_levels_or_default().await;
         let mine = levels.for_user(&me);
         let mut members = Vec::new();
-        if let Ok(list) = room.members_no_sync(matrix_sdk::RoomMemberships::JOIN).await {
+        if let Ok(list) = room
+            .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
+            .await
+        {
             for member in list {
                 members.push(member_json(&member, &levels));
             }
         }
         let mut invited = Vec::new();
-        if let Ok(list) = room.members_no_sync(matrix_sdk::RoomMemberships::INVITE).await {
+        if let Ok(list) = room
+            .members_no_sync(matrix_sdk::RoomMemberships::INVITE)
+            .await
+        {
             for member in list {
                 invited.push(member_json(&member, &levels));
             }
@@ -1273,14 +1503,24 @@ impl Session {
     async fn notify_verification(&self, update: Value) {
         let sender = self.updates.lock().expect("updates lock").clone();
         if let Some(sender) = sender {
-            let _ = sender.send(protocol::notification("verification", update).to_string()).await;
+            let _ = sender
+                .send(protocol::notification("verification", update).to_string())
+                .await;
         }
     }
 
     /// The devices of this account: the ones Corvus may verify this session with.
     async fn list_devices(&self) -> Result<Value, String> {
-        let me = self.client.user_id().ok_or_else(|| fail("not logged in"))?.to_owned();
-        let own = self.client.device_id().ok_or_else(|| fail("not logged in"))?.to_owned();
+        let me = self
+            .client
+            .user_id()
+            .ok_or_else(|| fail("not logged in"))?
+            .to_owned();
+        let own = self
+            .client
+            .device_id()
+            .ok_or_else(|| fail("not logged in"))?
+            .to_owned();
         let devices = self
             .client
             .encryption()
@@ -1311,7 +1551,11 @@ impl Session {
     /// flow id; the progress arrives as notifications.
     async fn verify_device(&self, params: &Map<String, Value>) -> Result<Value, String> {
         let raw = param(params, &["deviceId"]).ok_or_else(|| fail("no device id"))?;
-        let me = self.client.user_id().ok_or_else(|| fail("not logged in"))?.to_owned();
+        let me = self
+            .client
+            .user_id()
+            .ok_or_else(|| fail("not logged in"))?
+            .to_owned();
         let device_id = matrix_sdk::ruma::OwnedDeviceId::from(raw);
         let device = self
             .client
@@ -1397,13 +1641,19 @@ impl Session {
                     .await;
                 }
                 SasState::Done { .. } => {
-                    self.verifications.lock().expect("verification lock").remove(&flow_id);
+                    self.verifications
+                        .lock()
+                        .expect("verification lock")
+                        .remove(&flow_id);
                     self.notify_verification(json!({"flowId": flow_id, "state": "done"}))
                         .await;
                     return;
                 }
                 SasState::Cancelled(info) => {
-                    self.verifications.lock().expect("verification lock").remove(&flow_id);
+                    self.verifications
+                        .lock()
+                        .expect("verification lock")
+                        .remove(&flow_id);
                     self.notify_verification(json!({
                         "flowId": flow_id,
                         "state": "cancelled",
@@ -1428,7 +1678,11 @@ impl Session {
             .get(flow_id)
             .cloned()
             .ok_or_else(|| fail("this verification is not running any more"))?;
-        let result = if matches { sas.confirm().await } else { sas.mismatch().await };
+        let result = if matches {
+            sas.confirm().await
+        } else {
+            sas.mismatch().await
+        };
         result.map_err(|e| fail(format!("cannot answer the verification: {e}")))?;
         Ok(json!({}))
     }
@@ -1436,7 +1690,11 @@ impl Session {
     /// The dialog was closed without an answer: the flow goes, nothing else.
     async fn cancel_verification(&self, params: &Map<String, Value>) -> Result<Value, String> {
         let flow_id = param(params, &["flowId"]).ok_or_else(|| fail("no flow id"))?;
-        let sas = self.verifications.lock().expect("verification lock").remove(flow_id);
+        let sas = self
+            .verifications
+            .lock()
+            .expect("verification lock")
+            .remove(flow_id);
         if let Some(sas) = sas {
             sas.cancel()
                 .await
@@ -1447,10 +1705,16 @@ impl Session {
 
     async fn get_avatar(&self, params: &Map<String, Value>) -> Result<Value, String> {
         if let Some(room_id) = self.room_id_of(params) {
-            let id = RoomId::parse(&room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
-            let room = self.client.get_room(&id).ok_or_else(|| fail("unknown room"))?;
+            let id =
+                RoomId::parse(&room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
+            let room = self
+                .client
+                .get_room(&id)
+                .ok_or_else(|| fail("unknown room"))?;
             return match room.avatar(MediaFormat::File).await {
-                Ok(Some(bytes)) => Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)})),
+                Ok(Some(bytes)) => {
+                    Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+                }
                 _ => Err(fail("no avatar")),
             };
         }
@@ -1460,7 +1724,9 @@ impl Session {
             .and_then(Value::as_str)
             .ok_or_else(|| fail("no contact"))?;
         let user = UserId::parse(key).map_err(|_| fail(format!("not a user id: {key}")))?;
-        let Some(room) = self.direct_room_with(&user).await else { return Err(fail("no avatar")) };
+        let Some(room) = self.direct_room_with(&user).await else {
+            return Err(fail("no avatar"));
+        };
         let member = room.get_member_no_sync(&user).await.ok().flatten();
         let Some(uri) = member.and_then(|m| m.avatar_url().map(|uri| uri.to_string())) else {
             return Err(fail("no avatar"));
@@ -1526,7 +1792,7 @@ impl Session {
             .and_then(Value::as_str)
             .ok_or_else(|| fail("no attachment id"))?;
         let bytes = self.download(id).await?;
-        Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}) )
+        Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
     }
 
     /// Downloads the bytes behind an attachment id.
@@ -1549,7 +1815,10 @@ impl Session {
             .client
             .media()
             .get_media_content(
-                &MediaRequestParameters { source, format: MediaFormat::File },
+                &MediaRequestParameters {
+                    source,
+                    format: MediaFormat::File,
+                },
                 false,
             )
             .await
@@ -1568,12 +1837,14 @@ impl Session {
     /// a plain `mxc://` file and for an encrypted one, because the event content
     /// carries the key and hashes that decrypting needs.
     async fn source_of_event(&self, room_id: &str, event_id: &str) -> Result<MediaSource, String> {
-        let room_id = RoomId::parse(room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
+        let room_id =
+            RoomId::parse(room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
         let room = self
             .client
             .get_room(&room_id)
             .ok_or_else(|| fail(format!("unknown room {room_id}")))?;
-        let event_id = EventId::parse(event_id).map_err(|_| fail(format!("not an event id: {event_id}")))?;
+        let event_id =
+            EventId::parse(event_id).map_err(|_| fail(format!("not an event id: {event_id}")))?;
         let event = room
             .event(&event_id, None)
             .await
@@ -1584,10 +1855,13 @@ impl Session {
             .raw()
             .deserialize()
             .map_err(|e| fail(format!("cannot read the message: {e}")))?;
-        let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(message)) = seen else {
+        let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(message)) = seen
+        else {
             return Err(fail("that event is not a message"));
         };
-        let original = message.as_original().ok_or_else(|| fail("that message is not available"))?;
+        let original = message
+            .as_original()
+            .ok_or_else(|| fail("that message is not available"))?;
         source_of(&original.content.msgtype)
             .cloned()
             .ok_or_else(|| fail("that message has no file"))
@@ -1602,10 +1876,18 @@ impl Session {
                 let identity = self.identity.lock().expect("identity lock");
                 identity.locate(ts)
             };
-            let Some((room_id, event)) = located else { continue };
-            let Ok(room_id) = RoomId::parse(&room_id) else { continue };
-            let Some(room) = self.client.get_room(&room_id) else { continue };
-            let Ok(event_id) = EventId::parse(&event) else { continue };
+            let Some((room_id, event)) = located else {
+                continue;
+            };
+            let Ok(room_id) = RoomId::parse(&room_id) else {
+                continue;
+            };
+            let Some(room) = self.client.get_room(&room_id) else {
+                continue;
+            };
+            let Ok(event_id) = EventId::parse(&event) else {
+                continue;
+            };
             room.send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, event_id)
                 .await
                 .map_err(|e| fail(format!("cannot send the read receipt: {e}")))?;
@@ -1618,11 +1900,41 @@ impl Session {
         // `stop` is the field Corvus sends; `typing` is accepted as well.
         let typing = match params.get("stop").and_then(Value::as_bool) {
             Some(stop) => !stop,
-            None => params.get("typing").and_then(Value::as_bool).unwrap_or(true),
+            None => params
+                .get("typing")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
         };
         room.typing_notice(typing)
             .await
             .map_err(|e| fail(format!("cannot send the typing notice: {e}")))?;
+        Ok(json!({}))
+    }
+
+    async fn remote_delete(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let target_ts = params
+            .get("targetTimestamp")
+            .and_then(Value::as_i64)
+            .filter(|ts| *ts > 0)
+            .ok_or_else(|| fail("no target timestamp"))?;
+        // The timestamp map knows the room and the original event, also when
+        // the message was edited since it was sent.
+        let located = {
+            let identity = self.identity.lock().expect("identity lock");
+            identity.locate(target_ts)
+        };
+        let (room_id, event) = located.ok_or_else(|| fail("unknown message"))?;
+        let room_id =
+            RoomId::parse(&room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
+        let room = self
+            .client
+            .get_room(&room_id)
+            .ok_or_else(|| fail(format!("unknown room {room_id}")))?;
+        let event_id =
+            EventId::parse(&event).map_err(|_| fail(format!("not an event id: {event}")))?;
+        room.redact(&event_id, None, None)
+            .await
+            .map_err(|e| fail(format!("cannot delete the message: {e}")))?;
         Ok(json!({}))
     }
 
@@ -1691,7 +2003,9 @@ impl Session {
                                 });
                             }
                             Err(message) => {
-                                let _ = stdin_out.send(protocol::error(&None, message).to_string()).await;
+                                let _ = stdin_out
+                                    .send(protocol::error(&None, message).to_string())
+                                    .await;
                             }
                         }
                     }
@@ -1718,11 +2032,16 @@ impl Session {
         let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
         Ok(())
     }
-
 }
 
 /// One typing notice for Corvus, in the envelope shape it parses.
-fn typing_notification(room_id: &str, group: bool, user: &str, name: &str, started: bool) -> String {
+fn typing_notification(
+    room_id: &str,
+    group: bool,
+    user: &str,
+    name: &str,
+    started: bool,
+) -> String {
     let mut typing = json!({"action": if started { "STARTED" } else { "STOPPED" }});
     if group {
         typing["groupId"] = json!(room_id);
@@ -1766,7 +2085,10 @@ fn mention_ids(mentions: Option<&Mentions>) -> Vec<String> {
 
 /// Builds the message content for an outgoing message, with Matrix mention
 /// metadata and an HTML body when Corvus passed mention ranges.
-fn message_content(text: &str, params: &Map<String, Value>) -> Result<RoomMessageEventContent, String> {
+fn message_content(
+    text: &str,
+    params: &Map<String, Value>,
+) -> Result<RoomMessageEventContent, String> {
     let items: Vec<String> = match params.get("mention") {
         Some(Value::Array(values)) => values
             .iter()
@@ -1972,7 +2294,8 @@ pub fn login(args: &[String]) -> Result<(), String> {
             println!("{account} is already linked");
             return Ok(());
         }
-        let password = password.ok_or("login needs a password (CORVUS_MATRIX_PASSWORD or --password)")?;
+        let password =
+            password.ok_or("login needs a password (CORVUS_MATRIX_PASSWORD or --password)")?;
         let client = connect(&account, &homeserver).await?;
         let response = client
             .matrix_auth()
@@ -2032,12 +2355,19 @@ fn login_hint(message: &str) -> Option<&'static str> {
             "this address does not answer like a Matrix homeserver. Use the server address, for \
              example https://matrix.org, not a website page or a client URL",
         )
-    } else if lower.contains("m_forbidden") || lower.contains("invalid username") || lower.contains("m_unauthorized") {
-        Some("the server does not know this user id with this password. The user id needs its \
-              full form, @name:server")
+    } else if lower.contains("m_forbidden")
+        || lower.contains("invalid username")
+        || lower.contains("m_unauthorized")
+    {
+        Some(
+            "the server does not know this user id with this password. The user id needs its \
+              full form, @name:server",
+        )
     } else if lower.contains("cannot open the matrix store") {
-        Some("the local store of this account cannot be opened. Unlock Corvus again, or log the \
-              account out and in again")
+        Some(
+            "the local store of this account cannot be opened. Unlock Corvus again, or log the \
+              account out and in again",
+        )
     } else {
         None
     }
@@ -2152,8 +2482,8 @@ pub fn recover(args: &[String]) -> Result<(), String> {
 /// Revokes the saved access token on the homeserver. Returns an error when the
 /// server cannot be reached; the caller still removes the local data.
 fn revoke_session(account: &str) -> Result<(), String> {
-    let homeserver = accounts::homeserver_of(account)
-        .ok_or_else(|| fail("the homeserver is not recorded"))?;
+    let homeserver =
+        accounts::homeserver_of(account).ok_or_else(|| fail("the homeserver is not recorded"))?;
     let stored = accounts::session_json(account).ok_or_else(|| fail("no saved login"))?;
     let session: MatrixSession = serde_json::from_str(&stored)
         .map_err(|e| fail(format!("cannot read the saved login: {e}")))?;
@@ -2186,7 +2516,8 @@ pub fn logout(args: &[String]) -> Result<(), String> {
     if let Err(message) = revoke_session(&account) {
         eprintln!("corvus-matrix: the session was not revoked on the server: {message}");
     }
-    std::fs::remove_dir_all(&dir).map_err(|e| fail(format!("cannot remove {}: {e}", dir.display())))?;
+    std::fs::remove_dir_all(&dir)
+        .map_err(|e| fail(format!("cannot remove {}: {e}", dir.display())))?;
     println!("unlinked {account}");
     Ok(())
 }
@@ -2206,8 +2537,14 @@ mod tests {
 
     #[test]
     fn a_pasted_link_names_its_room() {
-        assert_eq!(room_target("!abc:example.org").as_deref(), Some("!abc:example.org"));
-        assert_eq!(room_target("  #room:example.org ").as_deref(), Some("#room:example.org"));
+        assert_eq!(
+            room_target("!abc:example.org").as_deref(),
+            Some("!abc:example.org")
+        );
+        assert_eq!(
+            room_target("  #room:example.org ").as_deref(),
+            Some("#room:example.org")
+        );
         assert_eq!(
             room_target("https://matrix.to/#/!abc:example.org?via=example.org").as_deref(),
             Some("!abc:example.org")
@@ -2246,8 +2583,14 @@ mod tests {
     fn a_known_extension_gets_its_content_type() {
         assert_eq!(mime_for("photo.PNG").essence_str(), "image/png");
         assert_eq!(mime_for("song.mp3").essence_str(), "audio/mpeg");
-        assert_eq!(mime_for("archive.unknown").essence_str(), "application/octet-stream");
-        assert_eq!(mime_for("no-extension").essence_str(), "application/octet-stream");
+        assert_eq!(
+            mime_for("archive.unknown").essence_str(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            mime_for("no-extension").essence_str(),
+            "application/octet-stream"
+        );
     }
 
     #[test]
@@ -2291,7 +2634,10 @@ mod tests {
 
     #[test]
     fn a_flag_reads_the_next_argument() {
-        let args: Vec<String> = ["--user", "@a:b", "-a", "@c:d"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["--user", "@a:b", "-a", "@c:d"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(flag(&args, "--user").as_deref(), Some("@a:b"));
         assert_eq!(flag(&args, "-a").as_deref(), Some("@c:d"));
         assert_eq!(flag(&args, "--missing"), None);

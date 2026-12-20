@@ -20,15 +20,17 @@ use matrix_sdk::encryption::verification::{
     SasState, SasVerification, VerificationRequest, VerificationRequestState,
 };
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
-use matrix_sdk::room::{MessagesOptions, Room};
+use matrix_sdk::room::{IncludeRelations, MessagesOptions, RelationsOptions, Room};
 use matrix_sdk::ruma::api::client::directory::get_public_rooms_filtered::v3::Request as PublicRoomsRequest;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
 };
+use matrix_sdk::ruma::api::Direction;
 use matrix_sdk::ruma::directory::{Filter as DirectoryFilter, PublicRoomsChunk};
+use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::receipt::ReceiptThread;
-use matrix_sdk::ruma::events::relation::{InReplyTo, Reply};
+use matrix_sdk::ruma::events::relation::{Annotation, InReplyTo, RelationType, Reply};
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::member::{
     MembershipState, OriginalSyncRoomMemberEvent, StrippedRoomMemberEvent,
@@ -45,6 +47,7 @@ use matrix_sdk::ruma::events::typing::SyncTypingEvent;
 use matrix_sdk::ruma::events::SyncStateEvent;
 use matrix_sdk::ruma::events::{
     AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent, Mentions,
+    OriginalSyncMessageLikeEvent,
 };
 use matrix_sdk::ruma::room::RoomType;
 use matrix_sdk::ruma::{
@@ -57,13 +60,76 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::accounts;
-use crate::envelope::{Attachment, Incoming};
+use crate::envelope::{Attachment, Incoming, Reaction};
 use crate::identity::Identity;
 use crate::protocol::{self, Request};
 
 /// Largest attachment this backend lets through. Corvus shows files inline
 /// and keeps them in memory, so one huge file must not exhaust the process.
 const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+
+/// One tracked `m.reaction` event, so its redaction can become a remove
+/// envelope for Corvus.
+#[derive(Clone, Debug)]
+struct ReactionRecord {
+    room_id: String,
+    target_event: String,
+    target_ts: i64,
+    target_author: String,
+    emoji: String,
+    sender: String,
+}
+
+/// The latest reaction event per room, target and reactor, plus the records
+/// needed to resolve a redacted reaction event id. Bounded so a long-lived
+/// process does not keep every reaction ever seen.
+#[derive(Default)]
+struct ReactionLog {
+    records: HashMap<String, ReactionRecord>,
+    active: HashMap<(String, String, String), String>,
+}
+
+const MAX_TRACKED_REACTIONS: usize = 4096;
+
+impl ReactionLog {
+    fn remember(&mut self, event_id: &str, record: ReactionRecord) {
+        if self.records.len() >= MAX_TRACKED_REACTIONS && !self.records.contains_key(event_id) {
+            if let Some(old_id) = self.records.keys().next().cloned() {
+                if let Some(old) = self.records.remove(&old_id) {
+                    let key = (old.room_id, old.target_event, old.sender);
+                    if self.active.get(&key).map(String::as_str) == Some(old_id.as_str()) {
+                        self.active.remove(&key);
+                    }
+                }
+            }
+        }
+        let key = (
+            record.room_id.clone(),
+            record.target_event.clone(),
+            record.sender.clone(),
+        );
+        self.active.insert(key, event_id.to_owned());
+        self.records.insert(event_id.to_owned(), record);
+    }
+
+    /// Returns the record when this event is the newest reaction of its reactor
+    /// on the target. An older reaction that was redacted after a newer one
+    /// replaced it in Corvus must not clear the newer emoji.
+    fn take_active(&mut self, event_id: &str) -> Option<ReactionRecord> {
+        let record = self.records.remove(event_id)?;
+        let key = (
+            record.room_id.clone(),
+            record.target_event.clone(),
+            record.sender.clone(),
+        );
+        if self.active.get(&key).map(String::as_str) == Some(event_id) {
+            self.active.remove(&key);
+            Some(record)
+        } else {
+            None
+        }
+    }
+}
 
 /// The account (a Matrix user id) this process serves.
 pub struct Session {
@@ -87,6 +153,8 @@ pub struct Session {
     /// Who is typing in each room, by room id. A Matrix typing event carries
     /// the full list, so the previous list says who started and who stopped.
     typing: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// Recent reactions, so redacting one becomes a remove envelope.
+    reactions: Arc<Mutex<ReactionLog>>,
 }
 
 impl Clone for Session {
@@ -101,6 +169,7 @@ impl Clone for Session {
             dms: Arc::clone(&self.dms),
             dm_lock: Arc::clone(&self.dm_lock),
             typing: Arc::clone(&self.typing),
+            reactions: Arc::clone(&self.reactions),
         }
     }
 }
@@ -227,6 +296,7 @@ impl Session {
             dms: Arc::new(Mutex::new(HashMap::new())),
             dm_lock: Arc::new(tokio::sync::Mutex::new(())),
             typing: Arc::new(Mutex::new(HashMap::new())),
+            reactions: Arc::new(Mutex::new(ReactionLog::default())),
         })
     }
 
@@ -522,11 +592,168 @@ impl Session {
         Some(protocol::notification("receive", json!({"envelope": envelope})).to_string())
     }
 
+    /// The Matrix user id that sent the message a reaction targets.
+    async fn target_author(&self, room: &Room, event_id: &str) -> String {
+        let Ok(id) = EventId::parse(event_id) else {
+            return String::new();
+        };
+        let Ok(event) = room.event(&id, None).await else {
+            return String::new();
+        };
+        event
+            .sender()
+            .map(|user| user.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Turns one `m.reaction` event into a Corvus reaction notification.
+    async fn reaction_notification(
+        &self,
+        room: &Room,
+        event: &OriginalSyncMessageLikeEvent<ReactionEventContent>,
+    ) -> Option<String> {
+        if room.is_space() {
+            return None;
+        }
+        let emoji = event.content.relates_to.key.trim();
+        if emoji.is_empty() {
+            return None;
+        }
+        let room_id = room.room_id().to_string();
+        let target_event = event.content.relates_to.event_id.as_str();
+        let target_ts = {
+            let identity = self.identity.lock().expect("identity lock");
+            identity.timestamp_of(&room_id, target_event)?
+        };
+        let target_author = self.target_author(room, target_event).await;
+        let me = self.client.user_id().map(|user| user.to_owned());
+        let own = me.as_ref().map(|user| user.as_str()) == Some(event.sender.as_str());
+        let group = self.is_group(room).await;
+        let member = room.get_member_no_sync(&event.sender).await.ok().flatten();
+        let sender_name = member
+            .as_ref()
+            .map(|m| m.name().to_owned())
+            .unwrap_or_else(|| event.sender.localpart().to_owned());
+        let peer = if group {
+            None
+        } else if own {
+            match self.cached_dm_peer(room.room_id().as_str()) {
+                Some(user) => Some(user),
+                None => self.peer_of(room).await.map(|user| user.to_string()),
+            }
+        } else {
+            Some(event.sender.to_string())
+        };
+        let group_name = if group {
+            self.room_title(room).await
+        } else {
+            String::new()
+        };
+        let origin_ms = i64::try_from(u64::from(event.origin_server_ts.0)).unwrap_or(0);
+        let ts_ms = if origin_ms > 0 { origin_ms } else { now_ms() };
+        let record = ReactionRecord {
+            room_id: room_id.clone(),
+            target_event: target_event.to_owned(),
+            target_ts,
+            target_author: target_author.clone(),
+            emoji: emoji.to_owned(),
+            sender: event.sender.to_string(),
+        };
+        self.reactions
+            .lock()
+            .expect("reactions lock")
+            .remember(event.event_id.as_str(), record);
+        let reaction = Reaction {
+            room_id,
+            group,
+            group_name,
+            peer,
+            sender: event.sender.to_string(),
+            sender_name,
+            ts_ms,
+            emoji: emoji.to_owned(),
+            remove: false,
+            target_ts,
+            target_author,
+            own,
+        };
+        Some(
+            protocol::notification("receive", json!({"envelope": reaction.to_envelope()}))
+                .to_string(),
+        )
+    }
+
+    /// Turns a redaction of a tracked reaction into a Corvus reaction removal.
+    async fn reaction_removed_notification(
+        &self,
+        room: &Room,
+        event: &OriginalSyncRoomRedactionEvent,
+        record: &ReactionRecord,
+    ) -> Option<String> {
+        if room.is_space() {
+            return None;
+        }
+        let me = self.client.user_id().map(|user| user.to_owned());
+        let own = me.as_ref().map(|user| user.as_str()) == Some(record.sender.as_str());
+        let group = self.is_group(room).await;
+        let reactor = UserId::parse(&record.sender).ok();
+        let member = match &reactor {
+            Some(user) => room.get_member_no_sync(user).await.ok().flatten(),
+            None => None,
+        };
+        let sender_name = member
+            .as_ref()
+            .map(|m| m.name().trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                reactor
+                    .as_ref()
+                    .map(|user| user.localpart().to_owned())
+                    .unwrap_or_else(|| record.sender.clone())
+            });
+        let peer = if group {
+            None
+        } else if own {
+            match self.cached_dm_peer(room.room_id().as_str()) {
+                Some(user) => Some(user),
+                None => self.peer_of(room).await.map(|user| user.to_string()),
+            }
+        } else {
+            Some(record.sender.clone())
+        };
+        let group_name = if group {
+            self.room_title(room).await
+        } else {
+            String::new()
+        };
+        let origin_ms = i64::try_from(u64::from(event.origin_server_ts.0)).unwrap_or(0);
+        let ts_ms = if origin_ms > 0 { origin_ms } else { now_ms() };
+        let reaction = Reaction {
+            room_id: room.room_id().to_string(),
+            group,
+            group_name,
+            peer,
+            sender: record.sender.clone(),
+            sender_name,
+            ts_ms,
+            emoji: record.emoji.clone(),
+            remove: true,
+            target_ts: record.target_ts,
+            target_author: record.target_author.clone(),
+            own,
+        };
+        Some(
+            protocol::notification("receive", json!({"envelope": reaction.to_envelope()}))
+                .to_string(),
+        )
+    }
+
     /// Turns a Matrix redaction into a Corvus delete notification.
     ///
     /// Corvus names a message by the timestamp it gave it, so the redacted
-    /// event id goes through the identity map. A redaction of an event this
-    /// device never saw has no timestamp and is ignored.
+    /// event id goes through the identity map. A redaction of a reaction turns
+    /// into a reaction removal instead. A redaction of an event this device
+    /// never saw has no timestamp and is ignored.
     async fn redaction_notification(
         &self,
         room: &Room,
@@ -537,6 +764,15 @@ impl Session {
         }
         let redacted = event.redacts.as_ref().or(event.content.redacts.as_ref())?;
         let room_id = room.room_id().to_string();
+        let removed_reaction = {
+            let mut reactions = self.reactions.lock().expect("reactions lock");
+            reactions.take_active(redacted.as_str())
+        };
+        if let Some(record) = removed_reaction {
+            return self
+                .reaction_removed_notification(room, event, &record)
+                .await;
+        }
         let target_ts = {
             let identity = self.identity.lock().expect("identity lock");
             identity.timestamp_of(&room_id, redacted.as_str())?
@@ -729,17 +965,27 @@ impl Session {
                 let Ok(seen) = event.kind.raw().deserialize() else {
                     continue;
                 };
-                let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
-                    message,
-                )) = seen
-                else {
+                let AnySyncTimelineEvent::MessageLike(kind) = seen else {
                     continue;
                 };
-                let Some(original) = message.as_original() else {
-                    continue;
-                };
-                if let Some(line) = self.notification_for(&room, original).await {
-                    lines.push(line);
+                match kind {
+                    AnySyncMessageLikeEvent::RoomMessage(message) => {
+                        let Some(original) = message.as_original() else {
+                            continue;
+                        };
+                        if let Some(line) = self.notification_for(&room, original).await {
+                            lines.push(line);
+                        }
+                    }
+                    AnySyncMessageLikeEvent::Reaction(reaction) => {
+                        let Some(original) = reaction.as_original() else {
+                            continue;
+                        };
+                        if let Some(line) = self.reaction_notification(&room, original).await {
+                            lines.push(line);
+                        }
+                    }
+                    _ => {}
                 }
             }
             for line in lines {
@@ -779,6 +1025,20 @@ impl Session {
                     }
                 }
             });
+
+        let session = self.clone();
+        let reactions = out.clone();
+        self.client.add_event_handler(
+            move |event: OriginalSyncMessageLikeEvent<ReactionEventContent>, room: Room| {
+                let session = session.clone();
+                let out = reactions.clone();
+                async move {
+                    if let Some(line) = session.reaction_notification(&room, &event).await {
+                        let _ = out.send(line).await;
+                    }
+                }
+            },
+        );
 
         let session = self.clone();
         let typing = out.clone();
@@ -860,6 +1120,7 @@ impl Session {
             "sendReceipt" => self.send_receipt(&params).await,
             "sendTyping" => self.send_typing(&params).await,
             "remoteDelete" => self.remote_delete(&params).await,
+            "sendReaction" => self.send_reaction(&params).await,
             // Signal-specific: a Matrix device is verified, it has no safety
             // number that could be compared.
             "listIdentities" => Ok(json!([])),
@@ -1911,6 +2172,141 @@ impl Session {
         Ok(json!({}))
     }
 
+    /// The account's own reaction events on a message, with their emoji keys.
+    async fn own_reactions(
+        &self,
+        room: &Room,
+        target: &EventId,
+    ) -> Result<Vec<(OwnedEventId, String)>, String> {
+        let mut events = Vec::new();
+        let mut from: Option<String> = None;
+        // The relations endpoint is paginated; ten pages of 100 cover every
+        // realistic message and keep one call bounded.
+        for _ in 0..10 {
+            let options = RelationsOptions {
+                from: from.clone(),
+                dir: Direction::Backward,
+                limit: Some(UInt::from(100u32)),
+                include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
+                recurse: false,
+            };
+            let relations = room
+                .relations(target.to_owned(), options)
+                .await
+                .map_err(|e| fail(format!("cannot read the reactions of the message: {e}")))?;
+            for event in relations.chunk {
+                let is_own = event
+                    .sender()
+                    .map(|sender| sender.as_str() == self.account.as_str())
+                    .unwrap_or(false);
+                if !is_own {
+                    continue;
+                }
+                let Some(event_id) = event.event_id() else {
+                    continue;
+                };
+                let Ok(value) = event.raw().deserialize_as_unchecked::<Value>() else {
+                    continue;
+                };
+                let Some(relates) = value.pointer("/content/m.relates_to") else {
+                    continue;
+                };
+                if relates.get("rel_type").and_then(Value::as_str) != Some("m.annotation") {
+                    continue;
+                }
+                if relates.get("event_id").and_then(Value::as_str) != Some(target.as_str()) {
+                    continue;
+                }
+                let key = relates
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                events.push((event_id.to_owned(), key));
+            }
+            match relations.next_batch_token {
+                Some(token) if Some(&token) != from.as_ref() => from = Some(token),
+                _ => break,
+            }
+        }
+        Ok(events)
+    }
+
+    async fn send_reaction(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let room = self.room_for(params).await?;
+        let room_id = room.room_id().to_string();
+        let target_ts = params
+            .get("targetTimestamp")
+            .and_then(Value::as_i64)
+            .filter(|ts| *ts > 0)
+            .ok_or_else(|| fail("no target message given"))?;
+        let target = {
+            let identity = self.identity.lock().expect("identity lock");
+            identity
+                .target_event_for(&room_id, target_ts)
+                .map(str::to_owned)
+        }
+        .ok_or_else(|| fail("the message for this reaction was not known"))?;
+        let target_id =
+            EventId::parse(&target).map_err(|_| fail(format!("not an event id: {target}")))?;
+        let remove = params
+            .get("remove")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let emoji = params
+            .get("emoji")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !remove && emoji.is_empty() {
+            return Err(fail("a reaction needs an emoji"));
+        }
+        let own_events = self.own_reactions(&room, &target_id).await?;
+        if remove {
+            for (event_id, _) in &own_events {
+                room.redact(event_id, None, None)
+                    .await
+                    .map_err(|e| fail(format!("the reaction was not removed: {e}")))?;
+            }
+            return Ok(json!({}));
+        }
+        if own_events.iter().any(|(_, key)| key == &emoji) {
+            return Ok(json!({}));
+        }
+        // Corvus shows one reaction per author and message; clear older own
+        // reactions before adding the new emoji so other clients agree.
+        for (event_id, _) in &own_events {
+            room.redact(event_id, None, None)
+                .await
+                .map_err(|e| fail(format!("the old reaction was not removed: {e}")))?;
+        }
+        let content = ReactionEventContent::new(Annotation::new(target_id, emoji.clone()));
+        let answer = room
+            .send(content)
+            .await
+            .map_err(|e| fail(format!("the reaction was not sent: {e}")))?;
+        let event_id = answer.response.event_id;
+        let target_author = params
+            .get("targetAuthor")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let record = ReactionRecord {
+            room_id,
+            target_event: target,
+            target_ts,
+            target_author,
+            emoji,
+            sender: self.account.clone(),
+        };
+        self.reactions
+            .lock()
+            .expect("reactions lock")
+            .remember(event_id.as_str(), record);
+        Ok(json!({}))
+    }
+
     async fn remote_delete(&self, params: &Map<String, Value>) -> Result<Value, String> {
         let target_ts = params
             .get("targetTimestamp")
@@ -2318,17 +2714,17 @@ pub fn login(args: &[String]) -> Result<(), String> {
             .ok_or("the homeserver returned no session")?;
         let json = serde_json::to_string(&session)
             .map_err(|e| fail(format!("cannot encode the session: {e}")))?;
-        accounts::remember(&response.user_id.to_string(), &homeserver)
+        accounts::remember(response.user_id.as_ref(), &homeserver)
             .map_err(|e| fail(format!("cannot record the account: {e}")))?;
-        accounts::set_session_json(&response.user_id.to_string(), &json)
+        accounts::set_session_json(response.user_id.as_ref(), &json)
             .map_err(|e| fail(format!("cannot save the login: {e}")))?;
-        accounts::set_store_plain(&response.user_id.to_string(), store_passphrase().is_none())
+        accounts::set_store_plain(response.user_id.as_ref(), store_passphrase().is_none())
             .map_err(|e| fail(format!("cannot record the store type: {e}")))?;
 
         // The recovery key is optional: with it the messages that were written
         // before this device existed become readable.
         if let Some(key) = recovery_key {
-            accounts::set_recovery_key(&response.user_id.to_string(), &key)
+            accounts::set_recovery_key(response.user_id.as_ref(), &key)
                 .map_err(|e| fail(format!("cannot save the recovery key: {e}")))?;
             match client.encryption().recovery().recover(&key).await {
                 Ok(()) => println!("restored the history with the recovery key"),
@@ -2641,5 +3037,42 @@ mod tests {
         assert_eq!(flag(&args, "--user").as_deref(), Some("@a:b"));
         assert_eq!(flag(&args, "-a").as_deref(), Some("@c:d"));
         assert_eq!(flag(&args, "--missing"), None);
+    }
+
+    fn reaction_record(sender: &str, emoji: &str) -> ReactionRecord {
+        ReactionRecord {
+            room_id: "!room:example.org".into(),
+            target_event: "$target".into(),
+            target_ts: 1000,
+            target_author: "@bob:example.org".into(),
+            emoji: emoji.into(),
+            sender: sender.into(),
+        }
+    }
+
+    #[test]
+    fn only_the_newest_reaction_from_a_reactor_is_removed() {
+        let mut log = ReactionLog::default();
+        log.remember("$old", reaction_record("@alice:example.org", "👍"));
+        log.remember("$new", reaction_record("@alice:example.org", "❤️"));
+        // Redacting the older Reaction after the newer one replaced it in
+        // Corvus leaves the newer emoji alone.
+        assert!(log.take_active("$old").is_none());
+        let active = log.take_active("$new").expect("the active reaction");
+        assert_eq!(active.emoji, "❤️");
+        assert_eq!(active.target_ts, 1000);
+        // A second redaction of the same event is ignored.
+        assert!(log.take_active("$new").is_none());
+    }
+
+    #[test]
+    fn reactions_of_different_reactors_keep_their_own_parent() {
+        let mut log = ReactionLog::default();
+        log.remember("$alice", reaction_record("@alice:example.org", "👍"));
+        log.remember("$bob", reaction_record("@bob:example.org", "🎉"));
+        let removed = log.take_active("$alice").expect("Alice's reaction");
+        assert_eq!(removed.sender, "@alice:example.org");
+        let remaining = log.take_active("$bob").expect("Bob's reaction");
+        assert_eq!(remaining.emoji, "🎉");
     }
 }

@@ -139,7 +139,7 @@ fn describe() -> serde_json::Value {
         "programVersion": VERSION,
         "accounts": accounts::list(),
         // A capability that is missing is off. These are the ones this version really
-        // implements; everything else (reactions, polls, stickers) is absent rather
+        // implements; everything else (polls, stickers) is absent rather
         // than half-working.
         "capabilities": [
             "text",
@@ -151,7 +151,8 @@ fn describe() -> serde_json::Value {
             "profiles",
             "receipts",
             "typing",
-            "mentions"
+            "mentions",
+            "reactions"
         ]
     })
 }
@@ -183,6 +184,9 @@ mod tests {
         assert_eq!(described["id"], json!("matrix"));
         let capabilities = described["capabilities"].as_array().expect("a list");
         assert!(capabilities.iter().any(|capability| capability == "text"));
+        assert!(capabilities
+            .iter()
+            .any(|capability| capability == "reactions"));
     }
 
     #[test]

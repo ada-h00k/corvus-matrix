@@ -11,7 +11,7 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
              └──────────────────────────────▶  corvus-matrix  (Matrix)
 ```
 
-## What works in 1.2
+## What works in 1.3
 
 | Area | State |
 | --- | --- |
@@ -24,7 +24,8 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
 | Avatars for people and rooms | yes |
 | Read receipts and typing notices (sent and received) | yes |
 | Editing and deleting messages for everyone | yes |
-| Reactions, polls, pins, stickers | no |
+| Reactions (add, receive, remove, also with edits) | yes |
+| Polls, pins, stickers | no |
 | View Once, disappearing messages, safety numbers, history import | no — these do not exist in Matrix |
 | Device verification (seven emojis, started from Corvus) | yes |
 | Key backup | yes, with the recovery key |
@@ -86,7 +87,7 @@ $XDG_DATA_HOME/corvus-matrix/accounts/<hash>/
   account          the Matrix user id
   homeserver       the homeserver URL
   store/           the SDK state store: rooms, members, crypto keys, message cache
-  identity.json    timestamp ↔ event id, for quotes, edits and read receipts
+  identity.json    timestamp ↔ event id, for quotes, edits, reactions and read receipts
   session.json     the login: user id, device id, access token (mode 0600)
   recovery-key     the key backup's recovery key, if one was given (mode 0600)
   store-plain      marker: this store has no passphrase (a login from a terminal)
@@ -122,7 +123,7 @@ keeps at most two arenas. None of this changes what the backend can do.
 `corvus-matrix` implements the `corvus-cli` protocol as Corvus uses it today:
 
 ```
-corvus-matrix --version                        # "corvus-matrix 1.2.1"
+corvus-matrix --version                        # "corvus-matrix 1.3.0"
 corvus-matrix describe                         # identity + capabilities as JSON
 corvus-matrix -o json listAccounts             # [{"number": "@you:example.org"}]
 corvus-matrix -a @you:example.org jsonRpc      # the session
@@ -144,7 +145,7 @@ Incoming messages are pushed as notifications:
 The envelope is the shape `crates/corvus-core/src/domain/envelope.rs` parses, so
 Corvus needs no change for a new message. Implemented methods: `send`,
 `listContacts`, `listGroups`, `getAvatar`, `getAttachment`, `downloadAttachment`,
-`sendReceipt`, `sendTyping`, `getProfile`, `updateProfile`, `createDirectRoom`,
+`sendReceipt`, `sendTyping`, `sendReaction`, `remoteDelete`, `getProfile`, `updateProfile`, `createDirectRoom`,
 `createRoom`, `joinRoom`, `listPublicRooms`, `listSpaces`, `spaceChildren`,
 `invite`, `roomInfo`, `updateRoom`, `leaveRoom`, `cancelVerification`,
 `listDevices`, `verifyDevice`, `confirmVerification`, `listIdentities` (always
@@ -175,15 +176,22 @@ A group message carries the room name in `groupInfo.groupName`, so Corvus can
 title a chat that only a message created. `listGroups` names a room by its
 `m.room.name`, then by its joined members, and only then by its room id.
 
+`sendReaction` adds an emoji reaction (`emoji`, `targetTimestamp`) to a message,
+takes it back with `remove: true`, or replaces the account's previous reaction on
+that message. Incoming `m.reaction` events and redactions arrive as Signal-shaped
+reaction envelopes; a reaction to an edited message addresses the original
+event through its Corvus timestamp.
+
 `verifyDevice` starts a short-auth-string verification with another device of the
 account. The progress is pushed as a `verification` notification (`requested`,
 `compare` with the seven emojis, `done`, `cancelled`), and `confirmVerification`
 takes the answer of the dialog.
 
 `describe` is the handshake the plan in the Corvus repository
-(`docs/MULTIMESSENGER.md`) describes. Corvus 1.9 still decides features from the
-version line, so `corvus-matrix` reports `1.2.1` and an empty Signal version,
-which turns the Signal-only controls off.
+(`docs/MULTIMESSENGER.md`) describes. Corvus still decides version-gated features
+from the version line: `corvus-matrix` reports `1.3.0` (Matrix reactions need
+1.3.0 or newer) and an empty Signal version, which turns the Signal-only controls
+off.
 
 ## Known limits
 
@@ -204,8 +212,8 @@ which turns the Signal-only controls off.
 cargo test
 ```
 
-Unit tests cover the envelope shape, the timestamp map, the JSON-RPC framing and
-the account directory. They do not cover the network: a run against a real
+Unit tests cover the envelope shape (including reactions), the reaction tracking,
+the timestamp map, the JSON-RPC framing and the account directory. They do not cover the network: a run against a real
 homeserver needs an account and is not part of `cargo test`.
 
 ## Working on the code

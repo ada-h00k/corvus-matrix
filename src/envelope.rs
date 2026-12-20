@@ -175,6 +175,71 @@ impl Incoming {
     }
 }
 
+/// One reaction change, in the shape Corvus parses. `own` reactions use the
+/// `syncMessage.sentMessage` form; reactions of others ride in a top-level
+/// `dataMessage.reaction`. `emoji` is empty and `remove` is true when the
+/// reaction was taken back.
+#[derive(Debug, Default, Clone)]
+pub struct Reaction {
+    pub room_id: String,
+    pub group: bool,
+    pub group_name: String,
+    /// The other person, for our own reaction in a direct room.
+    pub peer: Option<String>,
+    pub sender: String,
+    pub sender_name: String,
+    pub ts_ms: i64,
+    pub emoji: String,
+    pub remove: bool,
+    pub target_ts: i64,
+    pub target_author: String,
+    pub own: bool,
+}
+
+impl Reaction {
+    pub fn to_envelope(&self) -> Value {
+        let reaction = json!({
+            "emoji": if self.remove { "" } else { self.emoji.as_str() },
+            "isRemove": self.remove,
+            "targetAuthor": self.target_author.as_str(),
+            "targetAuthorNumber": self.target_author.as_str(),
+            "targetAuthorUuid": self.target_author.as_str(),
+            "targetSentTimestamp": self.target_ts,
+        });
+        let mut data = json!({
+            "timestamp": self.ts_ms,
+            "reaction": reaction,
+            "expiresInSeconds": 0,
+        });
+        if self.group {
+            data["groupInfo"] = json!({"groupId": self.room_id, "groupName": self.group_name});
+        }
+        if self.own {
+            data["destination"] = json!(if self.group {
+                self.room_id.as_str()
+            } else {
+                self.peer.as_deref().unwrap_or("")
+            });
+            return json!({
+                "source": self.sender,
+                "sourceUuid": self.sender,
+                "sourceName": "",
+                "timestamp": self.ts_ms,
+                "encrypted": false,
+                "syncMessage": {"sentMessage": data},
+            });
+        }
+        json!({
+            "source": self.sender,
+            "sourceUuid": self.sender,
+            "sourceName": self.sender_name,
+            "timestamp": self.ts_ms,
+            "encrypted": false,
+            "dataMessage": data,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +399,89 @@ mod tests {
             sent["editMessage"]["dataMessage"]["message"],
             json!("new text")
         );
+    }
+
+    #[test]
+    fn a_reaction_targets_the_author_and_timestamp() {
+        let reaction = Reaction {
+            room_id: "!room:example.org".into(),
+            group: true,
+            group_name: "Team".into(),
+            peer: None,
+            sender: "@alice:example.org".into(),
+            sender_name: "Alice".into(),
+            ts_ms: 1_700_000_000_900,
+            emoji: "👍".into(),
+            remove: false,
+            target_ts: 1_700_000_000_500,
+            target_author: "@bob:example.org".into(),
+            own: false,
+        };
+        let envelope = reaction.to_envelope();
+        assert_eq!(envelope["source"], json!("@alice:example.org"));
+        assert_eq!(envelope["sourceName"], json!("Alice"));
+        assert_eq!(envelope["dataMessage"]["reaction"]["emoji"], json!("👍"));
+        assert_eq!(
+            envelope["dataMessage"]["reaction"]["isRemove"],
+            json!(false)
+        );
+        assert_eq!(
+            envelope["dataMessage"]["reaction"]["targetAuthor"],
+            json!("@bob:example.org")
+        );
+        assert_eq!(
+            envelope["dataMessage"]["reaction"]["targetSentTimestamp"],
+            json!(1_700_000_000_500i64)
+        );
+        assert_eq!(
+            envelope["dataMessage"]["groupInfo"]["groupId"],
+            json!("!room:example.org")
+        );
+        assert!(envelope.get("syncMessage").is_none());
+    }
+
+    #[test]
+    fn our_own_reaction_is_a_sent_message_and_a_removal_clears_it() {
+        let mut reaction = Reaction {
+            room_id: "!room:example.org".into(),
+            peer: Some("@bob:example.org".into()),
+            sender: "@me:example.org".into(),
+            ts_ms: 1_700_000_000_900,
+            emoji: "❤️".into(),
+            target_ts: 1_700_000_000_500,
+            target_author: "@bob:example.org".into(),
+            own: true,
+            ..Reaction::default()
+        };
+        let envelope = reaction.to_envelope();
+        let sent = &envelope["syncMessage"]["sentMessage"];
+        assert_eq!(sent["destination"], json!("@bob:example.org"));
+        assert_eq!(sent["reaction"]["emoji"], json!("❤️"));
+        assert!(envelope.get("dataMessage").is_none());
+
+        reaction.remove = true;
+        let envelope = reaction.to_envelope();
+        let sent = &envelope["syncMessage"]["sentMessage"];
+        assert_eq!(sent["reaction"]["emoji"], json!(""));
+        assert_eq!(sent["reaction"]["isRemove"], json!(true));
+    }
+
+    #[test]
+    fn our_own_group_reaction_carries_the_room_as_destination() {
+        let reaction = Reaction {
+            room_id: "!room:example.org".into(),
+            group: true,
+            group_name: "Team".into(),
+            sender: "@me:example.org".into(),
+            ts_ms: 1_700_000_000_900,
+            emoji: "👍".into(),
+            target_ts: 1_700_000_000_500,
+            target_author: "@bob:example.org".into(),
+            own: true,
+            ..Reaction::default()
+        };
+        let sent = &reaction.to_envelope()["syncMessage"]["sentMessage"];
+        assert_eq!(sent["destination"], json!("!room:example.org"));
+        assert_eq!(sent["groupInfo"]["groupId"], json!("!room:example.org"));
     }
 }

@@ -84,7 +84,7 @@ cargo clippy --all-targets
 ## Versioning and docs
 
 - The version lives in `Cargo.toml` and is what `--version` prints. Corvus reads it, and a pinned release of this program is bundled in its AppImage and Flatpak; do not change the version line format without updating Corvus' parser. Keep the version strings in `README.md` and `describe` in line with `Cargo.toml`.
-- Update `README.md` when behaviour, supported methods, the feature table, environment variables or build requirements change. The environment variables in use are `CORVUS_CLI_SECRET`, `CORVUS_MATRIX_PASSWORD`, `CORVUS_MATRIX_RECOVERY_KEY` and `CORVUS_MATRIX_HOMESERVER`, plus `XDG_DATA_HOME` for the data directory.
+- Update `README.md` when behaviour, supported methods, the feature table, environment variables or build requirements change. The environment variables in use are `CORVUS_CLI_SECRET`, `CORVUS_CLI_SECRET_PREVIOUS`, `CORVUS_MATRIX_PASSWORD`, `CORVUS_MATRIX_RECOVERY_KEY` and `CORVUS_MATRIX_HOMESERVER`, plus `XDG_DATA_HOME` for the data directory.
 - A release must keep the asset names the Corvus workflows expect.
 
 ## Working style

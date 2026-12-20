@@ -5,7 +5,7 @@
 //! Matrix client, the sync loop and the method dispatch.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -56,17 +56,25 @@ use matrix_sdk::ruma::{
 };
 use matrix_sdk::{Client, SqliteStoreConfig};
 use serde_json::{json, Map, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::accounts;
 use crate::envelope::{Attachment, Incoming, Reaction};
 use crate::identity::Identity;
 use crate::protocol::{self, Request};
+use crate::secrets;
 
 /// Largest attachment this backend lets through. Corvus shows files inline
 /// and keeps them in memory, so one huge file must not exhaust the process.
 const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+
+/// Largest JSON-RPC request line this backend buffers. Corvus sends message
+/// text, paths and ids; attachments travel as file paths, never inline.
+const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// At most this many JSON-RPC calls run at once; further lines wait in the pipe.
+const MAX_CONCURRENT_REQUESTS: usize = 64;
 
 /// One tracked `m.reaction` event, so its redaction can become a remove
 /// envelope for Corvus.
@@ -178,13 +186,11 @@ fn fail(message: impl Into<String>) -> String {
     message.into()
 }
 
-/// The unlock secret Corvus already hands to its backends. It encrypts the
-/// Matrix store, so the session keys and the message store are as protected as
-/// the chat history.
-fn store_passphrase() -> Option<String> {
-    std::env::var("CORVUS_CLI_SECRET")
-        .ok()
-        .filter(|secret| !secret.is_empty())
+/// The unlock secret Corvus already hands to its backends. It is the
+/// passphrase of the Matrix store and unlocks the keyring of the saved login
+/// and the recovery key, so everything is as protected as the chat history.
+fn store_passphrase() -> Option<&'static str> {
+    secrets::current_secret()
 }
 
 /// Opens the local store of an account and connects to its homeserver.
@@ -195,12 +201,12 @@ fn store_passphrase() -> Option<String> {
 /// `build` may do.
 async fn connect(account: &str, homeserver: &str) -> Result<Client, String> {
     require_https_homeserver(homeserver)?;
-    let dir = accounts::account_dir(account);
+    let dir = accounts::account_dir(account)?;
     accounts::create_account_dir(account)
         .map_err(|e| fail(format!("cannot create {}: {e}", dir.display())))?;
     // The passphrase of a store cannot change after it was created, so an account
     // that was logged in from a terminal (no Corvus secret) keeps its plain store.
-    let passphrase = if accounts::store_is_plain(account) {
+    let passphrase: Option<&str> = if accounts::store_is_plain(account) {
         None
     } else {
         store_passphrase()
@@ -217,7 +223,7 @@ async fn connect(account: &str, homeserver: &str) -> Result<Client, String> {
     // minimum (one reads, one writes), and 500 KiB of cache is what the SDK's
     // own low-memory preset uses.
     let store = SqliteStoreConfig::new(dir.join("store"))
-        .passphrase(passphrase.as_deref())
+        .passphrase(passphrase)
         .pool_max_size(2)
         .cache_size(500_000)
         .journal_size_limit(2_000_000);
@@ -267,10 +273,10 @@ impl Session {
     /// Opens the store of an account and restores its saved login, so a running
     /// account needs no password.
     pub async fn open(account: &str) -> Result<Session, String> {
-        let dir = accounts::account_dir(account);
+        let dir = accounts::account_dir(account)?;
         let homeserver = accounts::homeserver_of(account)
             .ok_or_else(|| fail(format!("{account} is not a corvus-matrix account")))?;
-        let stored = accounts::session_json(account).ok_or_else(|| {
+        let stored = accounts::session_json(account)?.ok_or_else(|| {
             fail(format!(
                 "{account} is not logged in; run `corvus-matrix login`"
             ))
@@ -365,32 +371,55 @@ impl Session {
         if let Some(room) = self.cached_dm(user.as_str()) {
             return Some(room);
         }
+        // A room in `m.direct` is a direct chat even when it has a name or
+        // another shape; an untagged room must match the same rule as
+        // `is_group` (unnamed, two joined people). Prefer the tagged room, so
+        // a two-person group cannot win depending on room iteration order.
+        let mut untagged = None;
         for room in self.client.joined_rooms() {
-            if room.state() != matrix_sdk::RoomState::Joined {
+            if room.state() != matrix_sdk::RoomState::Joined || room.is_space() {
                 continue;
             }
-            let hit = if !room.direct_targets().is_empty() {
-                room.direct_targets()
-                    .iter()
-                    .any(|target| target.as_str() == user.as_str())
+            let targets = room.direct_targets();
+            let has_targets = !targets.is_empty();
+            let targets_user = targets
+                .iter()
+                .any(|target| target.as_str() == user.as_str());
+            let has_name = room
+                .name()
+                .map(|name| !name.trim().is_empty())
+                .unwrap_or(false);
+            let priority = if has_targets {
+                direct_room_priority(true, targets_user, has_name, 0, false)
+            } else if has_name {
+                0
             } else {
-                // A room nobody tagged as direct: two people in it is a direct chat.
                 match room
                     .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
                     .await
                 {
-                    Ok(members) => {
-                        members.len() == 2 && members.iter().any(|member| member.user_id() == user)
-                    }
-                    Err(_) => false,
+                    Ok(members) => direct_room_priority(
+                        false,
+                        false,
+                        has_name,
+                        members.len(),
+                        members.iter().any(|member| member.user_id() == user),
+                    ),
+                    Err(_) => 0,
                 }
             };
-            if hit {
+            if priority == 2 {
                 self.remember_dm(user.as_str(), room.room_id().as_str());
                 return Some(room);
             }
+            if priority == 1 && untagged.is_none() {
+                untagged = Some(room);
+            }
         }
-        None
+        if let Some(ref room) = untagged {
+            self.remember_dm(user.as_str(), room.room_id().as_str());
+        }
+        untagged
     }
 
     /// The peer of a direct room, from our side.
@@ -465,11 +494,11 @@ impl Session {
         // far: counting members alone would hide a fresh group until someone
         // accepts the invitation, and Corvus would never show it. An empty name
         // (a redacted name event) is no name.
-        if room
+        let has_name = room
             .name()
             .map(|name| !name.trim().is_empty())
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        if has_name {
             return true;
         }
         // A direct chat nobody tagged: two joined people, no name.
@@ -477,7 +506,7 @@ impl Session {
             .members_no_sync(matrix_sdk::RoomMemberships::JOIN)
             .await
         {
-            Ok(members) => members.len() != 2,
+            Ok(members) => !untagged_room_is_direct(has_name, members.len()),
             // Without a member list there is no reason to call it a direct chat:
             // a group key always finds its room again, a direct key does not.
             Err(_) => true,
@@ -531,6 +560,12 @@ impl Session {
         // original message by the timestamp it gave it.
         let (body, edit_of, formatted, mentioned_users) =
             if let Some(Relation::Replacement(replacement)) = &event.content.relates_to {
+                // Matrix servers do not check that an edit comes from the author
+                // of the original message. Without this check a room member could
+                // change someone else's message on this device.
+                if !edit_is_from_author(room, &replacement.event_id, &event.sender).await {
+                    return None;
+                }
                 let target_ts = {
                     let mut identity = self.identity.lock().expect("identity lock");
                     identity.remember_edit(event.event_id.as_str(), replacement.event_id.as_str());
@@ -912,7 +947,7 @@ impl Session {
     /// existed. Without a stored key nothing happens, and only new messages
     /// show up.
     pub async fn restore_history(&self) -> Result<(), String> {
-        let Some(key) = accounts::recovery_key_of(&self.account) else {
+        let Some(key) = accounts::recovery_key_of(&self.account)? else {
             return Ok(());
         };
         self.client
@@ -1097,6 +1132,7 @@ impl Session {
         let params = request.params.as_object().cloned().unwrap_or_default();
         let result = match request.method.as_str() {
             "send" => self.send(&params).await,
+            "sendReaction" => self.send_reaction(&params).await,
             "listContacts" => self.list_contacts().await,
             "listGroups" => self.list_groups().await,
             "getAvatar" => self.get_avatar(&params).await,
@@ -1120,7 +1156,6 @@ impl Session {
             "sendReceipt" => self.send_receipt(&params).await,
             "sendTyping" => self.send_typing(&params).await,
             "remoteDelete" => self.remote_delete(&params).await,
-            "sendReaction" => self.send_reaction(&params).await,
             // Signal-specific: a Matrix device is verified, it has no safety
             // number that could be compared.
             "listIdentities" => Ok(json!([])),
@@ -1212,8 +1247,8 @@ impl Session {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".to_owned());
-                let bytes =
-                    std::fs::read(path).map_err(|e| fail(format!("cannot read {name}: {e}")))?;
+                let bytes = read_file_limited(std::path::Path::new(path), MAX_ATTACHMENT_BYTES)
+                    .map_err(|e| fail(format!("cannot read {name}: {e}")))?;
                 let content_type = mime_for(&name);
                 let answer = room
                     .send_attachment(name, &content_type, bytes, AttachmentConfig::new())
@@ -1931,7 +1966,7 @@ impl Session {
     /// The answer of the dialog: the emojis match, or they do not.
     async fn confirm_verification(&self, params: &Map<String, Value>) -> Result<Value, String> {
         let flow_id = param(params, &["flowId"]).ok_or_else(|| fail("no flow id"))?;
-        let matches = params.get("match").and_then(Value::as_bool).unwrap_or(true);
+        let matches = verification_match(params)?;
         let sas = self
             .verifications
             .lock()
@@ -1972,12 +2007,11 @@ impl Session {
                 .client
                 .get_room(&id)
                 .ok_or_else(|| fail("unknown room"))?;
-            return match room.avatar(MediaFormat::File).await {
-                Ok(Some(bytes)) => {
-                    Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
-                }
-                _ => Err(fail("no avatar")),
+            let Some(uri) = room.avatar_url() else {
+                return Err(fail("no avatar"));
             };
+            let bytes = self.download(uri.as_str()).await?;
+            return Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}));
         }
         let key = params
             .get("contact")
@@ -2034,8 +2068,7 @@ impl Session {
                 .await
                 .map_err(|e| fail(format!("cannot remove the avatar: {e}")))?;
         } else if let Some(path) = params.get("avatar").and_then(Value::as_str) {
-            let bytes = tokio::fs::read(path)
-                .await
+            let bytes = read_file_limited(std::path::Path::new(path), MAX_ATTACHMENT_BYTES)
                 .map_err(|e| fail(format!("cannot read {path}: {e}")))?;
             let content_type = mime_for(path);
             account
@@ -2068,7 +2101,14 @@ impl Session {
                 let (room_id, event_id) = reference
                     .split_once('|')
                     .ok_or_else(|| fail(format!("bad attachment id {id}")))?;
-                self.source_of_event(room_id, event_id).await?
+                let (source, declared) = self.source_of_event(room_id, event_id).await?;
+                if declared.is_some_and(|size| size > MAX_ATTACHMENT_BYTES as u64) {
+                    return Err(fail(format!(
+                        "the attachment is too large (limit {} MiB)",
+                        MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                    )));
+                }
+                source
             }
             None => MediaSource::Plain(matrix_sdk::ruma::OwnedMxcUri::from(id)),
         };
@@ -2094,10 +2134,15 @@ impl Session {
         Ok(bytes)
     }
 
-    /// The file source of one message, read from the room again. This works for
-    /// a plain `mxc://` file and for an encrypted one, because the event content
-    /// carries the key and hashes that decrypting needs.
-    async fn source_of_event(&self, room_id: &str, event_id: &str) -> Result<MediaSource, String> {
+    /// The file source and declared size of one message, read from the room
+    /// again. This works for a plain `mxc://` file and for an encrypted one,
+    /// because the event content carries the key and hashes that decrypting
+    /// needs.
+    async fn source_of_event(
+        &self,
+        room_id: &str,
+        event_id: &str,
+    ) -> Result<(MediaSource, Option<u64>), String> {
         let room_id =
             RoomId::parse(room_id).map_err(|_| fail(format!("not a room id: {room_id}")))?;
         let room = self
@@ -2123,9 +2168,11 @@ impl Session {
         let original = message
             .as_original()
             .ok_or_else(|| fail("that message is not available"))?;
-        source_of(&original.content.msgtype)
+        let msgtype = &original.content.msgtype;
+        let source = source_of(msgtype)
             .cloned()
-            .ok_or_else(|| fail("that message has no file"))
+            .ok_or_else(|| fail("that message has no file"))?;
+        Ok((source, declared_size(msgtype)))
     }
 
     async fn send_receipt(&self, params: &Map<String, Value>) -> Result<Value, String> {
@@ -2379,21 +2426,28 @@ impl Session {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let stdin_session = self.clone();
         let stdin_out = out.clone();
+        let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS));
         tokio::spawn(async move {
-            let mut lines = BufReader::new(tokio::io::stdin()).lines();
+            let mut lines = BufReader::new(tokio::io::stdin());
             loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
+                match next_line_bounded(&mut lines, MAX_REQUEST_LINE_BYTES).await {
+                    Ok(Some(Ok(line))) => {
                         if line.trim().is_empty() {
                             continue;
                         }
                         match protocol::parse_request(&line) {
                             Ok(request) => {
+                                // Wait for a free slot before reading on, so a
+                                // flood of lines cannot spawn tasks without bound.
+                                let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
+                                    break;
+                                };
                                 let session = stdin_session.clone();
                                 let answer_out = stdin_out.clone();
                                 // Each call runs on its own: a slow upload must
                                 // not hold back a "typing" or a second message.
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let answer = session.handle(&request).await;
                                     let _ = answer_out.send(answer.to_string()).await;
                                 });
@@ -2404,6 +2458,11 @@ impl Session {
                                     .await;
                             }
                         }
+                    }
+                    Ok(Some(Err(message))) => {
+                        let _ = stdin_out
+                            .send(protocol::error(&None, message).to_string())
+                            .await;
                     }
                     Ok(None) => break,
                     Err(_) => break,
@@ -2450,6 +2509,111 @@ fn typing_notification(
         "typingMessage": typing,
     });
     protocol::notification("receive", json!({"envelope": envelope})).to_string()
+}
+
+/// Reads one request line with a size limit. A longer line is drained and
+/// reported as an error instead of being buffered in memory.
+async fn next_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<Result<String, String>>> {
+    let mut line: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    loop {
+        let (used, ended) = {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if line.is_empty() && !too_long {
+                    return Ok(None);
+                }
+                break;
+            }
+            let (chunk, used, ended) = match available.iter().position(|byte| *byte == b'\n') {
+                Some(index) => (&available[..index], index + 1, true),
+                None => (available, available.len(), false),
+            };
+            if !too_long {
+                if line.len() + chunk.len() > limit {
+                    too_long = true;
+                    line.clear();
+                } else {
+                    line.extend_from_slice(chunk);
+                }
+            }
+            (used, ended)
+        };
+        reader.consume(used);
+        if ended {
+            break;
+        }
+    }
+    if too_long {
+        return Ok(Some(Err(format!(
+            "the request line is larger than {limit} bytes"
+        ))));
+    }
+    match String::from_utf8(line) {
+        Ok(line) => Ok(Some(Ok(line.trim_end_matches('\r').to_owned()))),
+        Err(_) => Ok(Some(Err("the request line is not UTF-8".to_owned()))),
+    }
+}
+
+/// Reads at most `limit` bytes from a reader. One extra byte is read to detect
+/// a larger input, so a big file never lands in memory as a whole.
+fn read_limited<R: Read>(reader: R, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!(
+            "the file is larger than {} MiB",
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_file_limited(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    read_limited(file, limit)
+}
+
+/// Whether an edit event's sender is the sender of the event it replaces.
+///
+/// The target event is fetched again because the sync event only carries the
+/// new content. When the target cannot be read, the edit is refused rather than
+/// trusted.
+async fn edit_is_from_author(room: &Room, target: &EventId, sender: &UserId) -> bool {
+    let Ok(event) = room.event(target, None).await else {
+        return false;
+    };
+    let seen: AnySyncTimelineEvent = match event.kind.raw().deserialize() {
+        Ok(seen) => seen,
+        Err(_) => return false,
+    };
+    event_sender_matches(&seen, sender)
+}
+
+fn event_sender_matches(seen: &AnySyncTimelineEvent, sender: &UserId) -> bool {
+    timeline_sender(seen) == Some(sender)
+}
+
+fn timeline_sender(seen: &AnySyncTimelineEvent) -> Option<&UserId> {
+    match seen {
+        AnySyncTimelineEvent::MessageLike(message) => Some(message.sender()),
+        AnySyncTimelineEvent::State(_) => None,
+    }
+}
+
+/// The answer of the verification dialog. A missing or malformed answer is an
+/// error, never an implicit "they match".
+fn verification_match(params: &Map<String, Value>) -> Result<bool, String> {
+    params
+        .get("match")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| fail("confirmVerification needs a boolean \"match\""))
 }
 
 /// The text of a Matrix message, for the envelope's `message` field.
@@ -2527,26 +2691,22 @@ fn source_of(msgtype: &MessageType) -> Option<&MediaSource> {
 /// The id is `mx|<room>|<event>`, not the plain `mxc://` uri: the download needs
 /// the message, because the key of an encrypted file lives in it.
 fn attachment_of(msgtype: &MessageType, room_id: &str, event_id: &str) -> Option<Attachment> {
-    let (info_type, filename, size) = match msgtype {
+    let (info_type, filename) = match msgtype {
         MessageType::Image(image) => (
             image.info.as_ref().and_then(|info| info.mimetype.clone()),
             Some(image.filename.clone().unwrap_or_else(|| image.body.clone())),
-            image.info.as_ref().and_then(|info| info.size),
         ),
         MessageType::Audio(audio) => (
             audio.info.as_ref().and_then(|info| info.mimetype.clone()),
             Some(audio.body.clone()),
-            audio.info.as_ref().and_then(|info| info.size),
         ),
         MessageType::Video(video) => (
             video.info.as_ref().and_then(|info| info.mimetype.clone()),
             Some(video.filename.clone().unwrap_or_else(|| video.body.clone())),
-            video.info.as_ref().and_then(|info| info.size),
         ),
         MessageType::File(file) => (
             file.info.as_ref().and_then(|info| info.mimetype.clone()),
             Some(file.filename.clone().unwrap_or_else(|| file.body.clone())),
-            file.info.as_ref().and_then(|info| info.size),
         ),
         _ => return None,
     };
@@ -2555,8 +2715,22 @@ fn attachment_of(msgtype: &MessageType, room_id: &str, event_id: &str) -> Option
         id: format!("mx|{room_id}|{event_id}"),
         content_type: info_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
         filename: filename.unwrap_or_else(|| "file".to_owned()),
-        size: size.map(i64::from).unwrap_or(0),
+        size: declared_size(msgtype)
+            .map(|size| i64::try_from(size).unwrap_or(i64::MAX))
+            .unwrap_or(0),
     })
+}
+
+/// The size a message declares for its attachment, before it is downloaded.
+fn declared_size(msgtype: &MessageType) -> Option<u64> {
+    let size = match msgtype {
+        MessageType::Image(image) => image.info.as_ref().and_then(|info| info.size),
+        MessageType::Audio(audio) => audio.info.as_ref().and_then(|info| info.size),
+        MessageType::Video(video) => video.info.as_ref().and_then(|info| info.size),
+        MessageType::File(file) => file.info.as_ref().and_then(|info| info.size),
+        _ => None,
+    };
+    size.map(u64::from)
 }
 
 /// The first name in a request that carries a string, either directly
@@ -2577,6 +2751,31 @@ fn member_json(member: &matrix_sdk::BaseRoomMember, levels: &RoomPowerLevels) ->
         // may change the group as well.
         "admin": levels.for_user(member.user_id()) >= levels.kick,
     })
+}
+
+/// A room nobody tagged in `m.direct` is a direct chat only when it has no
+/// name and exactly two joined members.
+fn untagged_room_is_direct(has_name: bool, joined_members: usize) -> bool {
+    !has_name && joined_members == 2
+}
+
+/// How suitable a room is as the direct chat with one user: 2 when `m.direct`
+/// tags it for that user, 1 for an untagged two-person chat, 0 otherwise.
+fn direct_room_priority(
+    has_direct_targets: bool,
+    targets_user: bool,
+    has_name: bool,
+    joined_members: usize,
+    contains_user: bool,
+) -> u8 {
+    if has_direct_targets {
+        return if targets_user { 2 } else { 0 };
+    }
+    if untagged_room_is_direct(has_name, joined_members) && contains_user {
+        1
+    } else {
+        0
+    }
 }
 
 fn param<'a>(params: &'a Map<String, Value>, names: &[&str]) -> Option<&'a str> {
@@ -2686,7 +2885,7 @@ pub fn login(args: &[String]) -> Result<(), String> {
 
     let runtime = runtime()?;
     runtime.block_on(async move {
-        if accounts::session_json(&account).is_some() {
+        if accounts::session_json(&account)?.is_some() {
             println!("{account} is already linked");
             return Ok(());
         }
@@ -2864,6 +3063,9 @@ pub fn recover(args: &[String]) -> Result<(), String> {
         .or_else(|| flag(args, "--recovery-key"))
         .or_else(|| std::env::var("CORVUS_MATRIX_RECOVERY_KEY").ok())
         .ok_or("recover needs --key <recovery key>")?;
+    if accounts::session_json(&account)?.is_none() {
+        return Err(fail(format!("{account} is not linked")));
+    }
     accounts::set_recovery_key(&account, &key)
         .map_err(|e| fail(format!("cannot save the recovery key: {e}")))?;
     let runtime = runtime()?;
@@ -2880,7 +3082,7 @@ pub fn recover(args: &[String]) -> Result<(), String> {
 fn revoke_session(account: &str) -> Result<(), String> {
     let homeserver =
         accounts::homeserver_of(account).ok_or_else(|| fail("the homeserver is not recorded"))?;
-    let stored = accounts::session_json(account).ok_or_else(|| fail("no saved login"))?;
+    let stored = accounts::session_json(account)?.ok_or_else(|| fail("no saved login"))?;
     let session: MatrixSession = serde_json::from_str(&stored)
         .map_err(|e| fail(format!("cannot read the saved login: {e}")))?;
     let runtime = runtime()?;
@@ -2903,7 +3105,7 @@ pub fn logout(args: &[String]) -> Result<(), String> {
     let account = flag(args, "-a")
         .or_else(|| flag(args, "--user"))
         .ok_or("logout needs -a <account>")?;
-    let dir = accounts::account_dir(&account);
+    let dir = accounts::account_dir(&account)?;
     if !dir.exists() {
         return Err(fail(format!("{account} is not linked")));
     }
@@ -3029,6 +3231,19 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_room_is_preferred_over_a_two_person_group() {
+        assert_eq!(direct_room_priority(true, true, true, 2, true), 2);
+        assert_eq!(direct_room_priority(true, false, false, 2, true), 0);
+        assert_eq!(direct_room_priority(false, false, true, 2, true), 0);
+        assert_eq!(direct_room_priority(false, false, false, 2, true), 1);
+        assert_eq!(direct_room_priority(false, false, false, 2, false), 0);
+        assert_eq!(direct_room_priority(false, false, false, 3, true), 0);
+        assert!(untagged_room_is_direct(false, 2));
+        assert!(!untagged_room_is_direct(true, 2));
+        assert!(!untagged_room_is_direct(false, 3));
+    }
+
+    #[test]
     fn a_flag_reads_the_next_argument() {
         let args: Vec<String> = ["--user", "@a:b", "-a", "@c:d"]
             .iter()
@@ -3037,6 +3252,71 @@ mod tests {
         assert_eq!(flag(&args, "--user").as_deref(), Some("@a:b"));
         assert_eq!(flag(&args, "-a").as_deref(), Some("@c:d"));
         assert_eq!(flag(&args, "--missing"), None);
+    }
+
+    #[test]
+    fn a_verification_needs_an_explicit_match_answer() {
+        assert!(verification_match(&Map::new()).is_err());
+        let text = json!({"match": "yes"})
+            .as_object()
+            .expect("an object")
+            .clone();
+        assert!(verification_match(&text).is_err());
+        let yes = json!({"match": true})
+            .as_object()
+            .expect("an object")
+            .clone();
+        assert_eq!(verification_match(&yes), Ok(true));
+        let no = json!({"match": false})
+            .as_object()
+            .expect("an object")
+            .clone();
+        assert_eq!(verification_match(&no), Ok(false));
+    }
+
+    #[test]
+    fn only_the_sender_of_a_message_matches_its_edits() {
+        let event: AnySyncTimelineEvent = serde_json::from_value(json!({
+            "type": "m.room.message",
+            "event_id": "$event:example.org",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": {"msgtype": "m.text", "body": "hi"}
+        }))
+        .expect("a room message event");
+        let alice = UserId::parse("@alice:example.org").expect("a user id");
+        let bob = UserId::parse("@bob:example.org").expect("a user id");
+        assert!(event_sender_matches(&event, &alice));
+        assert!(!event_sender_matches(&event, &bob));
+    }
+
+    #[test]
+    fn a_file_above_the_limit_is_refused_not_buffered() {
+        let data: &[u8] = b"12345";
+        assert_eq!(read_limited(data, 5).expect("within the limit"), b"12345");
+        assert!(read_limited(data, 4).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_request_line_longer_than_the_limit_is_refused() {
+        let data: &[u8] = b"{\"method\":\"x\"}\nnext\n";
+        let mut reader = BufReader::new(data);
+        let line = next_line_bounded(&mut reader, 1024)
+            .await
+            .expect("read")
+            .expect("a line")
+            .expect("valid UTF-8");
+        assert_eq!(line, "{\"method\":\"x\"}");
+        let long: &[u8] = b"123456789\nok\n";
+        let mut reader = BufReader::new(long);
+        let first = next_line_bounded(&mut reader, 5).await.expect("read");
+        assert!(first.expect("a line").is_err());
+        let second = next_line_bounded(&mut reader, 5)
+            .await
+            .expect("read")
+            .expect("a line")
+            .expect("valid UTF-8");
+        assert_eq!(second, "ok");
     }
 
     fn reaction_record(sender: &str, emoji: &str) -> ReactionRecord {

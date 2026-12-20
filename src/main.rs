@@ -19,6 +19,7 @@ mod identity;
 mod matrix;
 mod mentions;
 mod protocol;
+mod secrets;
 
 use serde_json::json;
 
@@ -49,6 +50,7 @@ fn tune_allocator() {}
 
 fn main() {
     tune_allocator();
+    secrets::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(message) = run(&args) {
         // stderr is a log line for Corvus, not a dialog: the caller shows the
@@ -71,9 +73,10 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "describe" => {
+            let described = describe()?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&describe()).expect("a JSON value")
+                serde_json::to_string_pretty(&described).expect("a JSON value")
             );
             Ok(())
         }
@@ -118,8 +121,9 @@ fn help() {
          {NAME} -a <user id> jsonRpc\n\
          \n\
          The password can also come from CORVUS_MATRIX_PASSWORD, or be typed when\n\
-         it is missing. CORVUS_CLI_SECRET encrypts the local Matrix store; Corvus\n\
-         passes it automatically.\n\
+         it is missing. CORVUS_CLI_SECRET encrypts the local Matrix store, the\n\
+         saved login and the recovery key; Corvus passes it automatically (the\n\
+         replaced secret in CORVUS_CLI_SECRET_PREVIOUS after a passphrase change).\n\
          \n\
          The recovery key of the key backup (Element: Settings -> Encryption ->\n\
          Recovery key) unlocks the history of an encrypted account. It can be\n\
@@ -129,18 +133,18 @@ fn help() {
 }
 
 /// The handshake Corvus uses to know what this backend can do.
-fn describe() -> serde_json::Value {
-    json!({
+fn describe() -> Result<serde_json::Value, String> {
+    Ok(json!({
         "protocol": "corvus-backend",
         "version": PROTOCOL_VERSION,
         "id": "matrix",
         "name": "Matrix",
         "program": NAME,
         "programVersion": VERSION,
-        "accounts": accounts::list(),
+        "accounts": accounts::list()?,
         // A capability that is missing is off. These are the ones this version really
-        // implements; everything else (polls, stickers) is absent rather
-        // than half-working.
+        // implements; everything else (polls, pins, stickers) is absent rather than
+        // half-working.
         "capabilities": [
             "text",
             "attachments",
@@ -154,11 +158,11 @@ fn describe() -> serde_json::Value {
             "mentions",
             "reactions"
         ]
-    })
+    }))
 }
 
 fn list_accounts() -> Result<(), String> {
-    let accounts: Vec<serde_json::Value> = accounts::list()
+    let accounts: Vec<serde_json::Value> = accounts::list()?
         .iter()
         .map(|account| json!({"number": account}))
         .collect();
@@ -178,7 +182,7 @@ mod tests {
 
     #[test]
     fn describe_declares_the_protocol_it_speaks() {
-        let described = describe();
+        let described = describe().expect("a description");
         assert_eq!(described["protocol"], json!("corvus-backend"));
         assert_eq!(described["version"], json!(PROTOCOL_VERSION));
         assert_eq!(described["id"], json!("matrix"));

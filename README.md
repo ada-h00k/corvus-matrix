@@ -11,7 +11,7 @@ Corvus (Qt)  ──JSON-RPC over stdin/stdout──▶  corvus-cli     (Signal)
              └──────────────────────────────▶  corvus-matrix  (Matrix)
 ```
 
-## What works in 1.3
+## What works in 1.4
 
 | Area | State |
 | --- | --- |
@@ -61,8 +61,9 @@ minutes; the Qt program is not affected by that.
    `corvus-cli`.
 
 `corvus-matrix -o json listAccounts` shows the linked accounts, `logout -a
-@you:example.org` removes one and its local data. `recover -a @you:example.org
---key <recovery key>` restores the history of an account that is already linked.
+@you:example.org` removes one, its local data and revokes its access token on the
+homeserver. `recover -a @you:example.org --key <recovery key>` restores the
+history of an account that is already linked.
 
 ## History and the recovery key
 
@@ -72,7 +73,8 @@ cannot read without the room keys. Two ways lead to the older messages:
 - **Recovery key** (implemented): Element → Settings → Encryption → *Recovery
   key*. `corvus-matrix` imports the room keys from the key backup with it and
 then replays the newest 40 messages of every room, so the chats are there on the
-  first start. The key is kept in `recovery-key` (mode 0600).
+  first start. The key is kept in `recovery-key` (mode 0600; sealed with the
+  Corvus secret when one is available).
 - **Verification from another device**: the emoji comparison that Element
   offers. Corvus shows it under Accounts → Matrix → *Verify this device …*: pick
   the other device, compare the seven emojis there and confirm. A verified device
@@ -83,30 +85,45 @@ Without either, new messages arrive normally, but the history stays empty.
 ## Where the data lives
 
 ```
-$XDG_DATA_HOME/corvus-matrix/accounts/<hash>/
-  account          the Matrix user id
-  homeserver       the homeserver URL
-  store/           the SDK state store: rooms, members, crypto keys, message cache
-  identity.json    timestamp ↔ event id, for quotes, edits, reactions and read receipts
-  session.json     the login: user id, device id, access token (mode 0600)
-  recovery-key     the key backup's recovery key, if one was given (mode 0600)
-  store-plain      marker: this store has no passphrase (a login from a terminal)
+$XDG_DATA_HOME/corvus-matrix/
+  keyring.enc      wraps the master key with CORVUS_CLI_SECRET (mode 0600)
+  accounts/<hash>/
+    account          the Matrix user id
+    homeserver       the homeserver URL
+    store/           the SDK state store: rooms, members, crypto keys, message cache
+    identity.json    timestamp ↔ event id, for quotes, edits, reactions and read receipts
+    session.json     the login: user id, device id, access token (mode 0600)
+    recovery-key     the key backup's recovery key, if one was given (mode 0600)
+    store-plain      marker: this store has no passphrase (a login from a terminal)
 ```
 
 The directory name is a hash, so the path does not repeat who the account talks
-to. When Corvus starts the backend it passes the secret that unlocks its own
-history in `CORVUS_CLI_SECRET`; `corvus-matrix` uses the same secret as the
-passphrase of the SQLite store, so the rooms, messages and crypto keys are
-encrypted at rest with the same unlock as the chat history. Without Corvus (a
-manual `login` from a terminal), the store stays unencrypted and relies on the
-file permissions of the data directory; the account keeps that choice, because
-a SQLite store cannot change its passphrase later. `logout` and a new `login`
-from inside Corvus (which passes the secret) encrypts it.
+to. If neither `XDG_DATA_HOME` nor `HOME` is set, the program refuses to run
+instead of using a shared temporary directory. When Corvus starts the backend it
+passes the secret that unlocks its own history in `CORVUS_CLI_SECRET`;
+`corvus-matrix` uses the same secret as the passphrase of the SQLite store and,
+like `corvus-cli` and `corvus-irc`, to encrypt the saved login and the recovery
+key. `keyring.enc` wraps a random master key with a key derived from the secret
+by Argon2id, and the two files are XChaCha20-Poly1305 frames sealed with a
+subkey of that master key; the purpose and the account id are bound into the
+authentication. After a passphrase change Corvus also passes the replaced
+secret in `CORVUS_CLI_SECRET_PREVIOUS`; the keyring is then re-wrapped under
+the new secret and the files stay as they are.
 
-`session.json` holds the access token and is not covered by that passphrase: it
-is written owner-read-write only (0600), which is the same protection the other
-Matrix command line clients use. A token that leaks can be made useless by
-revoking the device in the homeserver's own account settings.
+Without Corvus (a manual `login` from a terminal, or manual commands without the
+variable), the store stays unencrypted and the saved login and recovery key stay
+plaintext with mode 0600, so the program still works without the variable. The
+account keeps that store choice, because a SQLite store cannot change its
+passphrase later. `logout` and a new `login` from inside Corvus (which passes
+the secret) encrypt the store, and plaintext logins from before are sealed on
+first use. A manual command on data that is already encrypted needs
+`CORVUS_CLI_SECRET` set by hand; otherwise it fails with a clear error.
+
+`session.json` holds the access token. With a secret it is encrypted like the
+recovery key; without one it is written owner-read-write only (0600), which is
+the same protection the other Matrix command line clients use. A token that
+leaks can be made useless by revoking the device in the homeserver's own
+account settings.
 
 ### Memory
 
@@ -116,14 +133,16 @@ two SQLite connections (the documented minimum: one reads, one writes) with a
 cache is off because Corvus reads history and members directly and the cache
 would keep a second copy of every received event, and the Tokio runtime uses
 two worker threads instead of one per core. On Linux with glibc the allocator
-keeps at most two arenas. None of this changes what the backend can do.
+keeps at most two arenas. Attachments are limited to 50 MiB in both directions,
+and one protocol request line to 16 MiB. None of this changes what the backend
+can do.
 
 ## The protocol
 
 `corvus-matrix` implements the `corvus-cli` protocol as Corvus uses it today:
 
 ```
-corvus-matrix --version                        # "corvus-matrix 1.3.0"
+corvus-matrix --version                        # "corvus-matrix 1.4.0"
 corvus-matrix describe                         # identity + capabilities as JSON
 corvus-matrix -o json listAccounts             # [{"number": "@you:example.org"}]
 corvus-matrix -a @you:example.org jsonRpc      # the session
@@ -145,7 +164,7 @@ Incoming messages are pushed as notifications:
 The envelope is the shape `crates/corvus-core/src/domain/envelope.rs` parses, so
 Corvus needs no change for a new message. Implemented methods: `send`,
 `listContacts`, `listGroups`, `getAvatar`, `getAttachment`, `downloadAttachment`,
-`sendReceipt`, `sendTyping`, `sendReaction`, `remoteDelete`, `getProfile`, `updateProfile`, `createDirectRoom`,
+`sendReaction`, `sendReceipt`, `sendTyping`, `getProfile`, `updateProfile`, `createDirectRoom`,
 `createRoom`, `joinRoom`, `listPublicRooms`, `listSpaces`, `spaceChildren`,
 `invite`, `roomInfo`, `updateRoom`, `leaveRoom`, `cancelVerification`,
 `listDevices`, `verifyDevice`, `confirmVerification`, `listIdentities` (always
@@ -189,7 +208,7 @@ takes the answer of the dialog.
 
 `describe` is the handshake the plan in the Corvus repository
 (`docs/MULTIMESSENGER.md`) describes. Corvus still decides version-gated features
-from the version line: `corvus-matrix` reports `1.3.0` (Matrix reactions need
+from the version line: `corvus-matrix` reports `1.4.0` (Matrix reactions need
 1.3.0 or newer) and an empty Signal version, which turns the Signal-only controls
 off.
 
@@ -203,8 +222,9 @@ off.
   per-account store from the plan is in place.
 * Verification works from Corvus with another device of the same account. An
   incoming request (the other device starts) is not answered yet.
-* `logout` deletes the local data. It does not revoke the device on the
-  homeserver — that is done in the account settings of the homeserver.
+* `logout` deletes the local data and revokes the access token on the
+  homeserver. The device can stay in the account's device list; remove it in
+  the account settings of the homeserver.
 
 ## Tests
 
@@ -213,7 +233,8 @@ cargo test
 ```
 
 Unit tests cover the envelope shape (including reactions), the reaction tracking,
-the timestamp map, the JSON-RPC framing and the account directory. They do not cover the network: a run against a real
+the timestamp map, the direct-room selection, the JSON-RPC framing and the
+account directory. They do not cover the network: a run against a real
 homeserver needs an account and is not part of `cargo test`.
 
 ## Working on the code

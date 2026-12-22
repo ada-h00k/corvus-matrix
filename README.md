@@ -142,7 +142,7 @@ can do.
 `corvus-matrix` implements the `corvus-cli` protocol as Corvus uses it today:
 
 ```
-corvus-matrix --version                        # "corvus-matrix 1.4.0"
+corvus-matrix --version                        # "corvus-matrix 1.5.0"
 corvus-matrix describe                         # identity + capabilities as JSON
 corvus-matrix -o json listAccounts             # [{"number": "@you:example.org"}]
 corvus-matrix -a @you:example.org jsonRpc      # the session
@@ -163,7 +163,7 @@ Incoming messages are pushed as notifications:
 
 The envelope is the shape `crates/corvus-core/src/domain/envelope.rs` parses, so
 Corvus needs no change for a new message. Implemented methods: `send`,
-`listContacts`, `listGroups`, `getAvatar`, `getAttachment`, `downloadAttachment`,
+`listContacts`, `listGroups`, `getAvatar`, `getContactProfile`, `getAttachment`, `downloadAttachment`,
 `sendReaction`, `sendReceipt`, `sendTyping`, `getProfile`, `updateProfile`, `createDirectRoom`,
 `createRoom`, `joinRoom`, `listPublicRooms`, `listSpaces`, `spaceChildren`,
 `invite`, `roomInfo`, `updateRoom`, `leaveRoom`, `cancelVerification`,
@@ -206,9 +206,13 @@ account. The progress is pushed as a `verification` notification (`requested`,
 `compare` with the seven emojis, `done`, `cancelled`), and `confirmVerification`
 takes the answer of the dialog.
 
+`getContactProfile` takes a Matrix user id as `recipient` and returns what the
+homeserver publishes for that account: `name`, `username`, `address` (the user
+id) and `about` (a published status or bio text when the server exposes one).
+
 `describe` is the handshake the plan in the Corvus repository
 (`docs/MULTIMESSENGER.md`) describes. Corvus still decides version-gated features
-from the version line: `corvus-matrix` reports `1.4.0` (Matrix reactions need
+from the version line: `corvus-matrix` reports `1.5.0` (Matrix reactions need
 1.3.0 or newer) and an empty Signal version, which turns the Signal-only controls
 off.
 

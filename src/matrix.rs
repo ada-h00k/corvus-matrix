@@ -22,6 +22,7 @@ use matrix_sdk::encryption::verification::{
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::{IncludeRelations, MessagesOptions, RelationsOptions, Room};
 use matrix_sdk::ruma::api::client::directory::get_public_rooms_filtered::v3::Request as PublicRoomsRequest;
+use matrix_sdk::ruma::api::client::profile::DisplayName;
 use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
@@ -1136,6 +1137,7 @@ impl Session {
             "listContacts" => self.list_contacts().await,
             "listGroups" => self.list_groups().await,
             "getAvatar" => self.get_avatar(&params).await,
+            "getContactProfile" => self.get_contact_profile(&params).await,
             "getProfile" => self.get_profile().await,
             "updateProfile" => self.update_profile(&params).await,
             "createDirectRoom" => self.create_direct_room(&params).await,
@@ -2028,6 +2030,31 @@ impl Session {
         };
         let bytes = self.download(&uri).await?;
         Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes)}))
+    }
+
+    /// What a direct chat partner publishes in their Matrix profile: display
+    /// name and, when the homeserver returns one, the status text. `recipient`
+    /// is the Matrix user id.
+    async fn get_contact_profile(&self, params: &Map<String, Value>) -> Result<Value, String> {
+        let raw = param(params, &["recipient", "contact", "userId"])
+            .ok_or_else(|| fail("no recipient"))?;
+        let user = UserId::parse(raw).map_err(|_| fail(format!("not a user id: {raw}")))?;
+        let profile = self
+            .client
+            .account()
+            .fetch_user_profile_of(&user)
+            .await
+            .map_err(|e| fail(format!("cannot read the profile of {user}: {e}")))?;
+        let display_name = profile
+            .get_static::<DisplayName>()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let about = ["status", "bio", "about"]
+            .iter()
+            .find_map(|field| profile.get(field).and_then(Value::as_str))
+            .unwrap_or_default();
+        Ok(contact_profile_json(&user, &display_name, about))
     }
 
     /// Display name and avatar of the signed-in account. The GUI shows them in
@@ -3129,9 +3156,28 @@ pub fn daemon(account: &str) -> Result<(), String> {
     })
 }
 
+fn contact_profile_json(user: &UserId, display_name: &str, about: &str) -> Value {
+    json!({
+        "name": display_name.trim(),
+        "username": user.as_str(),
+        "address": user.as_str(),
+        "about": about.trim(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_contact_profile_names_the_user_and_keeps_the_status() {
+        let user = UserId::parse("@alice:example.org").expect("user id");
+        let profile = contact_profile_json(&user, "  Alice  ", "  Hi there  ");
+        assert_eq!(profile["name"], json!("Alice"));
+        assert_eq!(profile["username"], json!("@alice:example.org"));
+        assert_eq!(profile["address"], json!("@alice:example.org"));
+        assert_eq!(profile["about"], json!("Hi there"));
+    }
 
     #[test]
     fn a_pasted_link_names_its_room() {

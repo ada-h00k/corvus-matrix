@@ -153,6 +153,7 @@ fn describe() -> Result<serde_json::Value, String> {
             "verification",
             "avatars",
             "profiles",
+            "contact_profiles",
             "receipts",
             "typing",
             "mentions",
@@ -191,6 +192,9 @@ mod tests {
         assert!(capabilities
             .iter()
             .any(|capability| capability == "reactions"));
+        assert!(capabilities
+            .iter()
+            .any(|capability| capability == "contact_profiles"));
     }
 
     #[test]
